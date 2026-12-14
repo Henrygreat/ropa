@@ -1,0 +1,221 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum ServiceTier {
+  TIER_400
+  TIER_550
+}
+
+enum PlatformId {
+  LINKEDIN
+  INSTAGRAM
+  FACEBOOK
+  TIKTOK
+  YOUTUBE
+  X
+  THREADS
+  PINTEREST
+  BLUESKY
+  SNAPCHAT
+  GOOGLE_BUSINESS
+}
+
+enum PublishingMode {
+  AUTO_PUBLISH
+  MANUAL_PUBLISHING
+  CONNECTION_REQUIRED
+}
+
+enum VariantStatus {
+  DRAFT
+  NEEDS_PRODUCTION
+  PENDING_ENCIF_APPROVAL
+  ENCIF_APPROVED
+  SCHEDULED
+  PUBLISHING
+  PUBLISHED_AUTO
+  MANUAL_HANDOFF_READY
+  PUBLISHED_MANUAL
+  FAILED
+}
+
+enum MediaType {
+  IMAGE
+  VIDEO
+  CAROUSEL
+  AUDIO
+  DOCUMENT
+}
+
+model ClientWorkspace {
+  id                     String             @id @default(cuid())
+  name                   String
+  industry               String
+  website                String?
+  tier                   ServiceTier        @default(TIER_400)
+  monthlyPostAllowance   Int                @default(12)
+  encifApprovalMandatory Boolean            @default(true)
+  encifApprovalLead      String
+  createdAt              DateTime           @default(now())
+  updatedAt              DateTime           @updatedAt
+
+  accounts     ConnectedAccount[]
+  assets       ContentAsset[]
+  campaigns    CampaignBrief[]
+  variants     ChannelVariant[]
+  interactions InboxInteraction[]
+}
+
+model ConnectedAccount {
+  id                String         @id @default(cuid())
+  workspaceId       String
+  platformId        PlatformId
+  displayName       String
+  handle            String
+  accountType       String
+  connected         Boolean        @default(false)
+  verifiedLiveApi   Boolean        @default(false)
+  publishingMode    PublishingMode @default(CONNECTION_REQUIRED)
+  grantedScopes     String[]
+  encryptedTokenRef String?
+  tokenExpiresAt    DateTime?
+  lastCheckedAt     DateTime?
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  workspace    ClientWorkspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  variants     ChannelVariant[]
+  interactions InboxInteraction[]
+
+  @@index([workspaceId, platformId])
+}
+
+model ContentAsset {
+  id               String    @id @default(cuid())
+  workspaceId      String
+  title            String
+  mediaType        MediaType
+  aspectRatio      String
+  resolution       String
+  durationSec      Int?
+  hasLicensedAudio Boolean   @default(false)
+  storageKey       String
+  fileName         String
+  approvedByEncif  Boolean   @default(false)
+  approvedAt       DateTime?
+  tags             String[]
+  notes            String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  workspace ClientWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, approvedByEncif])
+}
+
+model CampaignBrief {
+  id             String   @id @default(cuid())
+  workspaceId    String
+  title          String
+  objective      String
+  coreIdea       String
+  targetAudience String
+  keyTakeaways   String[]
+  callToAction   String
+  landingUrl     String?
+  utmCampaign    String
+  createdBy      String
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  workspace ClientWorkspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  variants  ChannelVariant[]
+
+  @@index([workspaceId])
+}
+
+model ChannelVariant {
+  id              String        @id @default(cuid())
+  campaignId      String
+  workspaceId     String
+  accountId       String
+  platformId      PlatformId
+  formatId        String
+  headline        String?
+  caption         String
+  hashtags        String[]
+  ctaText         String?
+  targetUrl       String?
+  assetIds        String[]
+  scheduledFor    DateTime
+  status          VariantStatus @default(DRAFT)
+  encifApproved   Boolean       @default(false)
+  encifApprovedBy String?
+  encifApprovedAt DateTime?
+  productionFlags Json          @default("[]")
+  idempotencyKey  String        @unique
+  attemptCount    Int           @default(0)
+  lastAttemptAt   DateTime?
+  externalPostId  String?
+  externalPostUrl String?
+  lastErrorCode   String?
+  lastErrorDetail String?
+  manualReminderAt DateTime?
+  manualNote      String?
+  liveManualUrl   String?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  campaign  CampaignBrief        @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  workspace ClientWorkspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  account   ConnectedAccount     @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  metrics   PostMetricSnapshot[]
+
+  @@index([workspaceId, status, scheduledFor])
+  @@index([campaignId])
+}
+
+model PostMetricSnapshot {
+  id               String   @id @default(cuid())
+  variantId        String
+  reach            Int      @default(0)
+  engagement       Int      @default(0)
+  clicks           Int      @default(0)
+  trackedEnquiries Int      @default(0)
+  metricSource     String
+  enquirySource    String
+  syncedAt         DateTime @default(now())
+
+  variant ChannelVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+
+  @@index([variantId, syncedAt])
+}
+
+model InboxInteraction {
+  id            String     @id @default(cuid())
+  workspaceId   String
+  accountId     String
+  platformId    PlatformId
+  kind          String
+  authorName    String
+  authorHandle  String
+  message       String
+  status        String     @default("open")
+  replyText     String?
+  repliedAt     DateTime?
+  sourceLabel   String
+  canReplyViaApi Boolean   @default(false)
+  nativeUrl     String
+  receivedAt    DateTime   @default(now())
+
+  workspace ClientWorkspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  account   ConnectedAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, status])
+}

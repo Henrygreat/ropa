@@ -1,0 +1,109 @@
+# Coolify Docker Compose Stack — Rupa by ENCIF (Web App + Background Worker + PostgreSQL)
+# Point Coolify's Docker Compose resource to: docker-compose.coolify.yml
+# Expose service "web" on port 8080 with your Coolify domain (SERVICE_FQDN_WEB).
+
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VITE_APP_MODE: ${VITE_APP_MODE:-demo}
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-/api}
+    restart: unless-stopped
+    expose:
+      - "8080"
+    environment:
+      - NODE_ENV=production
+      - APP_URL=${APP_URL}
+      - SERVICE_FQDN_WEB
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    restart: unless-stopped
+    expose:
+      - "8090"
+    environment:
+      - NODE_ENV=production
+      - DATABASE_URL=${DATABASE_URL}
+      - SESSION_SECRET=${SESSION_SECRET}
+      - TOKEN_ENCRYPTION_KEY=${TOKEN_ENCRYPTION_KEY}
+      - WORKER_POLL_INTERVAL_MS=${WORKER_POLL_INTERVAL_MS:-15000}
+      - WORKER_CONCURRENCY=${WORKER_CONCURRENCY:-5}
+      - MAX_PUBLISH_RETRIES=${MAX_PUBLISH_RETRIES:-3}
+      - ENCIF_FINAL_APPROVAL_REQUIRED=${ENCIF_FINAL_APPROVAL_REQUIRED:-true}
+      - UPLOAD_DIR=/var/lib/rupa/uploads
+      - S3_ENDPOINT=${S3_ENDPOINT:-}
+      - S3_REGION=${S3_REGION:-eu-west-2}
+      - S3_BUCKET=${S3_BUCKET:-}
+      - S3_ACCESS_KEY_ID=${S3_ACCESS_KEY_ID:-}
+      - S3_SECRET_ACCESS_KEY=${S3_SECRET_ACCESS_KEY:-}
+      - LINKEDIN_CLIENT_ID=${LINKEDIN_CLIENT_ID:-}
+      - LINKEDIN_CLIENT_SECRET=${LINKEDIN_CLIENT_SECRET:-}
+      - LINKEDIN_REDIRECT_URI=${LINKEDIN_REDIRECT_URI:-}
+      - META_APP_ID=${META_APP_ID:-}
+      - META_APP_SECRET=${META_APP_SECRET:-}
+      - META_REDIRECT_URI=${META_REDIRECT_URI:-}
+      - TIKTOK_CLIENT_KEY=${TIKTOK_CLIENT_KEY:-}
+      - TIKTOK_CLIENT_SECRET=${TIKTOK_CLIENT_SECRET:-}
+      - TIKTOK_REDIRECT_URI=${TIKTOK_REDIRECT_URI:-}
+      - YOUTUBE_CLIENT_ID=${YOUTUBE_CLIENT_ID:-}
+      - YOUTUBE_CLIENT_SECRET=${YOUTUBE_CLIENT_SECRET:-}
+      - YOUTUBE_REDIRECT_URI=${YOUTUBE_REDIRECT_URI:-}
+      - X_CLIENT_ID=${X_CLIENT_ID:-}
+      - X_CLIENT_SECRET=${X_CLIENT_SECRET:-}
+      - THREADS_APP_ID=${THREADS_APP_ID:-}
+      - THREADS_APP_SECRET=${THREADS_APP_SECRET:-}
+      - PINTEREST_APP_ID=${PINTEREST_APP_ID:-}
+      - PINTEREST_APP_SECRET=${PINTEREST_APP_SECRET:-}
+      - BLUESKY_SERVICE_URL=${BLUESKY_SERVICE_URL:-https://bsky.social}
+      - SNAPCHAT_CLIENT_ID=${SNAPCHAT_CLIENT_ID:-}
+      - SNAPCHAT_CLIENT_SECRET=${SNAPCHAT_CLIENT_SECRET:-}
+      - GOOGLE_BUSINESS_CLIENT_ID=${GOOGLE_BUSINESS_CLIENT_ID:-}
+      - GOOGLE_BUSINESS_CLIENT_SECRET=${GOOGLE_BUSINESS_CLIENT_SECRET:-}
+      - SMTP_HOST=${SMTP_HOST:-}
+      - SMTP_PORT=${SMTP_PORT:-587}
+      - SMTP_USER=${SMTP_USER:-}
+      - SMTP_PASS=${SMTP_PASS:-}
+      - SMTP_FROM=${SMTP_FROM:-rupa@encif.co.uk}
+      - ALERT_WEBHOOK_URL=${ALERT_WEBHOOK_URL:-}
+    volumes:
+      - rupa_uploads:/var/lib/rupa/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8090/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-rupa}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB:-rupa_prod}
+    volumes:
+      - rupa_pgdata:/var/lib/postgresql/data
+      - ./prisma/migrations/20261214233000_init_rupa_multiplatform/migration.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-rupa} -d ${POSTGRES_DB:-rupa_prod}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  rupa_pgdata:
+  rupa_uploads:

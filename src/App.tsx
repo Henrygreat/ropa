@@ -173,11 +173,14 @@ export function App() {
   const workspaces = auth.workspaces || [];
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0];
 
+  const activeVariants = snapshot
+    ? snapshot.variants.filter((v) => v.status !== 'ARCHIVED')
+    : [];
   const approvedRatio =
-    snapshot && snapshot.variants.length > 0
-      ? snapshot.variants.filter(
+    activeVariants.length > 0
+      ? activeVariants.filter(
           (v) => v.encifApproved && v.approvedVersion === v.contentVersion
-        ).length / snapshot.variants.length
+        ).length / activeVariants.length
       : 1;
   const healthScore = Math.max(40, Math.min(100, Math.round(60 + approvedRatio * 40)));
 
@@ -194,7 +197,7 @@ export function App() {
       label: 'Calendar & Queue',
       icon: CalendarDays,
       badge:
-        snapshot?.variants.filter(
+        activeVariants.filter(
           (v) => !v.encifApproved || v.approvedVersion !== v.contentVersion
         ).length || undefined,
     },

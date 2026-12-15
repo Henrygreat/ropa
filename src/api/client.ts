@@ -190,6 +190,8 @@ export interface ApiVariant {
     code: string;
     label: string;
     detail: string;
+    fixLabel?: string;
+    fixTarget?: 'media' | 'caption' | 'format' | 'schedule';
     severity: 'blocker' | 'warning';
     resolved: boolean;
   }>;

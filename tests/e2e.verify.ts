@@ -314,6 +314,7 @@ async function main() {
           headline: 'Winter Skin Ritual Pin',
           caption: 'Initial v1 caption for Pinterest manual handoff.',
           hashtags: ['#Skincare'],
+          assetIds: [revUpload.json.asset.id],
           scheduledFor: new Date(Date.now() + 3600 * 1000).toISOString(),
           submitForApproval: true,
         },
@@ -870,6 +871,134 @@ async function main() {
       'TikTok confirm_single showed name+@handle before save; LinkedIn select_multiple returned Member + Org and saved ONLY ENCIF Studio Ltd'
     );
 
+    // T7: Instagram draft with ZERO assets -> Needs Production blocker visible -> attach flyer clears blocker -> approve -> edit revokes approval -> archive
+    const igAccount = igSavedRows[0];
+    const countBeforeIgDraft = await prisma.channelVariant.count({ where: { workspaceId: ws1Id } });
+
+    const igZeroCamp = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${ws1Id}/campaigns`, {
+      title: 'Instagram Flyer Campaign',
+      coreIdea: 'Testing zero-asset Instagram validation blocker and in-place fix',
+      variants: [
+        {
+          accountId: igAccount.id,
+          platformId: 'INSTAGRAM',
+          formatId: 'ig_carousel',
+          headline: 'Spring Open Day',
+          caption: 'Join us this Saturday for our atelier open day!',
+          hashtags: ['#AtelierOpenDay'],
+          assetIds: [], // ZERO ASSETS intentionally!
+          scheduledFor: new Date(Date.now() + 7200 * 1000).toISOString(),
+          submitForApproval: true,
+        },
+      ],
+    });
+    assert.equal(igZeroCamp.status, 201);
+    const igDraft = igZeroCamp.json.variants[0];
+    assert.equal(igDraft.status, 'NEEDS_PRODUCTION');
+    assert.ok(Array.isArray(igDraft.productionFlags));
+    const igMediaBlocker = igDraft.productionFlags.find((f: any) => f.code === 'needs_media');
+    assert.ok(igMediaBlocker, 'Expected needs_media blocker on zero-asset Instagram draft');
+    assert.equal(igMediaBlocker.fixLabel, 'Attach an image');
+    assert.equal(igMediaBlocker.fixTarget, 'media');
+
+    // Approval MUST be rejected (409) while blocker is present
+    const blockedApprove = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${ws1Id}/variants/${igDraft.id}/approve`
+    );
+    assert.equal(blockedApprove.status, 409);
+    assert.match(blockedApprove.json.error, /Attach an image/);
+
+    // Upload a flyer image & attach it IN PLACE to the SAME draft (editing caption, format, media & schedule — zero duplicates!)
+    const flyerFd = new FormData();
+    flyerFd.append('file', new Blob(['flyer image bytes'], { type: 'image/png' }), 'spring-open-day-flyer.png');
+    flyerFd.append('title', 'Spring Open Day Flyer');
+    const flyerUpload = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${ws1Id}/assets`, undefined, {
+      formData: flyerFd,
+    });
+    assert.equal(flyerUpload.status, 201);
+
+    const newSchedule = new Date(Date.now() + 10800 * 1000).toISOString();
+    const attachEdit = await reqJson(
+      baseUrl,
+      adminJar,
+      'PATCH',
+      `/api/workspaces/${ws1Id}/variants/${igDraft.id}`,
+      {
+        caption: 'Join us this Saturday — swipe the flyer for full details!',
+        formatId: 'ig_carousel',
+        assetIds: [flyerUpload.json.asset.id],
+        scheduledFor: newSchedule,
+      }
+    );
+    assert.equal(attachEdit.status, 200);
+    assert.equal(attachEdit.json.variant.id, igDraft.id); // SAME draft, no duplicate!
+    assert.equal(attachEdit.json.validation.isValid, true);
+    assert.equal(attachEdit.json.validation.blockers.length, 0);
+    assert.equal(attachEdit.json.variant.status, 'DRAFT');
+    assert.equal(
+      await prisma.channelVariant.count({ where: { workspaceId: ws1Id } }),
+      countBeforeIgDraft + 1
+    );
+
+    // Same draft can now be approved!
+    const igApprove = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${ws1Id}/variants/${igDraft.id}/approve`
+    );
+    assert.equal(igApprove.status, 200);
+    assert.equal(igApprove.json.variant.encifApproved, true);
+    assert.equal(igApprove.json.variant.approvedVersion, attachEdit.json.variant.contentVersion);
+
+    // Editing approved content revokes approval and requires fresh approval
+    const igEditAfterApprove = await reqJson(
+      baseUrl,
+      adminJar,
+      'PATCH',
+      `/api/workspaces/${ws1Id}/variants/${igDraft.id}`,
+      { caption: 'Updated approved caption — requires fresh ENCIF approval.' }
+    );
+    assert.equal(igEditAfterApprove.status, 200);
+    assert.equal(igEditAfterApprove.json.approvalRevoked, true);
+    assert.equal(igEditAfterApprove.json.variant.encifApproved, false);
+    assert.equal(igEditAfterApprove.json.variant.approvedVersion, null);
+
+    // Client Reviewer CANNOT archive (403); ENCIF Admin CAN archive same unpublished draft
+    const revArchiveDenied = await reqJson(
+      baseUrl,
+      reviewerJar,
+      'POST',
+      `/api/workspaces/${ws1Id}/variants/${igDraft.id}/archive`
+    );
+    assert.equal(revArchiveDenied.status, 403);
+
+    const igArchived = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${ws1Id}/variants/${igDraft.id}/archive`
+    );
+    assert.equal(igArchived.status, 200);
+    assert.equal(igArchived.json.variant.status, 'ARCHIVED');
+
+    // Published posts CANNOT be archived (409)
+    const pubArchiveDenied = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${ws1Id}/variants/${pinVariantId}/archive`
+    );
+    assert.equal(pubArchiveDenied.status, 409);
+
+    pass(
+      'Instagram zero-asset blocker, in-place flyer fix, revalidation, approval & archive',
+      '0-asset IG=NEEDS_PRODUCTION (Attach an image, approve=409) -> attach flyer on same ID cleared blocker (no duplicate) -> approved -> edit revoked approval -> archived (reviewer=403, published=409)'
+    );
+
     console.log('\nALL E2E PRODUCTION VERIFICATION CHECKS PASSED:', results.length);
   } finally {
     if (server) {
@@ -881,8 +1010,16 @@ async function main() {
     const { prisma } = await import('../server/prisma.js');
     await prisma.$disconnect();
     await pg.stop();
-    fs.rmSync(TEST_DB_DIR, { recursive: true, force: true });
-    fs.rmSync(TEST_UPLOAD_DIR, { recursive: true, force: true });
+    try {
+      fs.rmSync(TEST_DB_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch {
+      // ignore Windows temp dir handle release delay
+    }
+    try {
+      fs.rmSync(TEST_UPLOAD_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch {
+      // ignore
+    }
   }
 }
 

@@ -231,18 +231,22 @@ export async function processClaimedJob(
     return { finalStatus: 'CANCELLED', reason: 'VARIANT_DELETED' };
   }
 
-  // CRITICAL SAFETY RECHECK: approved version must still match the queued expectedContentVersion
+  // CRITICAL SAFETY RECHECK: archived drafts or revoked/edited versions must NEVER dispatch
   if (
+    variant.status === 'ARCHIVED' ||
     !variant.encifApproved ||
     variant.approvedVersion !== job.expectedContentVersion ||
     variant.contentVersion !== job.expectedContentVersion
   ) {
-    const reason = `Approval revoked or content edited (expected approved v${job.expectedContentVersion}, current v${variant.contentVersion}, approvedVersion=${variant.approvedVersion ?? 'none'}).`;
+    const reason =
+      variant.status === 'ARCHIVED'
+        ? 'Draft was archived before dispatch.'
+        : `Approval revoked or content edited (expected approved v${job.expectedContentVersion}, current v${variant.contentVersion}, approvedVersion=${variant.approvedVersion ?? 'none'}).`;
     await db.publishJob.update({
       where: { id: job.id },
       data: {
         status: 'CANCELLED',
-        lastErrorCode: 'APPROVAL_VERSION_MISMATCH',
+        lastErrorCode: variant.status === 'ARCHIVED' ? 'VARIANT_ARCHIVED' : 'APPROVAL_VERSION_MISMATCH',
         lastErrorMessage: reason,
         lockedAt: null,
         lockedBy: null,

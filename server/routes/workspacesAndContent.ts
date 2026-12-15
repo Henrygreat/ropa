@@ -13,6 +13,7 @@ import {
 } from '../auth.js';
 import { resolveWorkspaceAccess } from '../rbac.js';
 import { evaluatePublishEligibility, PROVIDER_CATALOG } from '../oauthProviders.js';
+import { validateVariantServerSide } from '../variantValidation.js';
 
 export const workspacesAndContentRouter = Router();
 
@@ -488,12 +489,32 @@ workspacesAndContentRouter.post(
           },
         });
 
+        const allAssetIds = Array.from(
+          new Set(parsed.data.variants.flatMap((v) => v.assetIds))
+        );
+        const workspaceAssets = allAssetIds.length
+          ? await tx.contentAsset.findMany({
+              where: { workspaceId, id: { in: allAssetIds } },
+              select: { id: true, mediaType: true, aspectRatio: true, hasLicensedAudio: true },
+            })
+          : [];
+        const assetMap = new Map(workspaceAssets.map((a) => [a.id, a]));
+
         const createdVariants = [];
         for (const v of parsed.data.variants) {
-          const hasBlocker = (v.productionFlags as Array<{ severity?: string; resolved?: boolean }>).some(
-            (f) => f.severity === 'blocker' && !f.resolved
-          );
-          const status: VariantStatus = hasBlocker
+          const attachedAssets = v.assetIds
+            .map((id) => assetMap.get(id))
+            .filter((a): a is NonNullable<typeof a> => Boolean(a));
+
+          const validation = validateVariantServerSide({
+            platformId: v.platformId,
+            formatId: v.formatId,
+            caption: v.caption,
+            hashtags: v.hashtags,
+            attachedAssets,
+          });
+
+          const status: VariantStatus = !validation.isValid
             ? 'NEEDS_PRODUCTION'
             : v.submitForApproval
             ? 'PENDING_ENCIF_APPROVAL'
@@ -510,20 +531,20 @@ workspacesAndContentRouter.post(
               workspaceId,
               accountId: v.accountId,
               platformId: v.platformId,
-              formatId: v.formatId,
+              formatId: validation.format.id,
               headline: v.headline || null,
               caption: v.caption,
               hashtags: v.hashtags,
               ctaText: v.ctaText || null,
               targetUrl: v.targetUrl || null,
-              assetIds: v.assetIds,
+              assetIds: attachedAssets.map((a) => a.id),
               scheduledFor: safeDate,
               status,
               contentVersion: 1,
               approvedVersion: null,
               encifApproved: false,
-              productionFlags: v.productionFlags,
-              idempotencyKey: `rupa:${campaign.id}:${v.accountId}:${v.formatId}:v1:${Date.now()}-${Math.random()
+              productionFlags: validation.flags as unknown as object,
+              idempotencyKey: `rupa:${campaign.id}:${v.accountId}:${validation.format.id}:v1:${Date.now()}-${Math.random()
                 .toString(36)
                 .slice(2, 6)}`,
             },
@@ -579,25 +600,54 @@ workspacesAndContentRouter.patch(
       if (!existing) {
         return res.status(404).json({ error: 'Draft variant not found in this workspace.' });
       }
-      if (existing.status === 'PUBLISHED_AUTO' || existing.status === 'PUBLISHED_MANUAL') {
-        return res.status(409).json({ error: 'Published posts cannot be modified.' });
+      if (
+        existing.status === 'PUBLISHED_AUTO' ||
+        existing.status === 'PUBLISHED_MANUAL' ||
+        existing.status === 'ARCHIVED'
+      ) {
+        return res.status(409).json({
+          error:
+            existing.status === 'ARCHIVED'
+              ? 'Archived drafts cannot be edited.'
+              : 'Published posts cannot be modified.',
+        });
       }
+
+      const nextCaption = parsed.data.caption ?? existing.caption;
+      const nextHashtags = parsed.data.hashtags ?? existing.hashtags;
+      const nextFormatId = parsed.data.formatId ?? existing.formatId;
+      const nextAssetIds = parsed.data.assetIds ?? existing.assetIds;
+
+      const attachedAssets = nextAssetIds.length
+        ? await prisma.contentAsset.findMany({
+            where: { workspaceId, id: { in: nextAssetIds } },
+            select: { id: true, mediaType: true, aspectRatio: true, hasLicensedAudio: true },
+          })
+        : [];
+      if (attachedAssets.length !== new Set(nextAssetIds).size) {
+        return res.status(400).json({
+          error: 'One or more attached media assets do not belong to this workspace.',
+        });
+      }
+
+      // Authoritative server-side revalidation after edit
+      const validation = validateVariantServerSide({
+        platformId: existing.platformId,
+        formatId: nextFormatId,
+        caption: nextCaption,
+        hashtags: nextHashtags,
+        attachedAssets,
+      });
 
       const contentChanged =
         (parsed.data.caption !== undefined && parsed.data.caption !== existing.caption) ||
         (parsed.data.headline !== undefined && (parsed.data.headline || null) !== existing.headline) ||
-        (parsed.data.formatId !== undefined && parsed.data.formatId !== existing.formatId) ||
+        (parsed.data.formatId !== undefined && validation.format.id !== existing.formatId) ||
         (parsed.data.hashtags !== undefined &&
           JSON.stringify(parsed.data.hashtags) !== JSON.stringify(existing.hashtags)) ||
         (parsed.data.assetIds !== undefined &&
           JSON.stringify(parsed.data.assetIds) !== JSON.stringify(existing.assetIds)) ||
         (parsed.data.targetUrl !== undefined && (parsed.data.targetUrl || null) !== existing.targetUrl);
-
-      const nextFlags = (parsed.data.productionFlags ?? existing.productionFlags) as Array<{
-        severity?: string;
-        resolved?: boolean;
-      }>;
-      const hasBlocker = Array.isArray(nextFlags) && nextFlags.some((f) => f.severity === 'blocker' && !f.resolved);
 
       const updated = await prisma.$transaction(async (tx) => {
         const nextVersion = contentChanged ? existing.contentVersion + 1 : existing.contentVersion;
@@ -619,12 +669,14 @@ workspacesAndContentRouter.patch(
           cancelledJobsCount = cancelled.count;
         }
 
-        const nextStatus: VariantStatus = hasBlocker
+        const nextStatus: VariantStatus = !validation.isValid
           ? 'NEEDS_PRODUCTION'
           : shouldRevokeApproval
           ? 'DRAFT'
           : parsed.data.submitForApproval
           ? 'PENDING_ENCIF_APPROVAL'
+          : existing.status === 'NEEDS_PRODUCTION'
+          ? 'DRAFT'
           : contentChanged
           ? 'DRAFT'
           : existing.status;
@@ -637,16 +689,16 @@ workspacesAndContentRouter.patch(
           where: { id: existing.id },
           data: {
             headline: parsed.data.headline !== undefined ? parsed.data.headline || null : existing.headline,
-            caption: parsed.data.caption ?? existing.caption,
-            hashtags: parsed.data.hashtags ?? existing.hashtags,
+            caption: nextCaption,
+            hashtags: nextHashtags,
             ctaText: parsed.data.ctaText !== undefined ? parsed.data.ctaText || null : existing.ctaText,
             targetUrl: parsed.data.targetUrl !== undefined ? parsed.data.targetUrl || null : existing.targetUrl,
-            formatId: parsed.data.formatId ?? existing.formatId,
-            assetIds: parsed.data.assetIds ?? existing.assetIds,
+            formatId: validation.format.id,
+            assetIds: attachedAssets.map((a) => a.id),
             scheduledFor: Number.isNaN(nextScheduledFor.getTime())
               ? existing.scheduledFor
               : nextScheduledFor,
-            productionFlags: nextFlags,
+            productionFlags: validation.flags as unknown as object,
             contentVersion: nextVersion,
             approvedVersion: shouldRevokeApproval ? null : existing.approvedVersion,
             encifApproved: shouldRevokeApproval ? false : existing.encifApproved,
@@ -669,7 +721,16 @@ workspacesAndContentRouter.patch(
           });
         }
 
-        return { variant, approvalRevoked: shouldRevokeApproval, cancelledJobsCount };
+        return {
+          variant,
+          validation: {
+            isValid: validation.isValid,
+            blockers: validation.blockers,
+            flags: validation.flags,
+          },
+          approvalRevoked: shouldRevokeApproval,
+          cancelledJobsCount,
+        };
       });
 
       return res.json(updated);
@@ -761,10 +822,37 @@ workspacesAndContentRouter.post(
       if (!variant) {
         return res.status(404).json({ error: 'Variant not found in this workspace.' });
       }
-      const flags = (variant.productionFlags as Array<{ severity?: string; resolved?: boolean }>) || [];
-      if (flags.some((f) => f.severity === 'blocker' && !f.resolved)) {
+      if (variant.status === 'ARCHIVED') {
+        return res.status(409).json({ error: 'Archived drafts cannot be approved.' });
+      }
+
+      const attachedAssets = variant.assetIds.length
+        ? await prisma.contentAsset.findMany({
+            where: { workspaceId, id: { in: variant.assetIds } },
+            select: { id: true, mediaType: true, aspectRatio: true, hasLicensedAudio: true },
+          })
+        : [];
+      const validation = validateVariantServerSide({
+        platformId: variant.platformId,
+        formatId: variant.formatId,
+        caption: variant.caption,
+        hashtags: variant.hashtags,
+        attachedAssets,
+      });
+
+      if (!validation.isValid) {
+        await prisma.channelVariant.update({
+          where: { id: variant.id },
+          data: {
+            status: 'NEEDS_PRODUCTION',
+            productionFlags: validation.flags as unknown as object,
+          },
+        });
         return res.status(409).json({
-          error: 'Resolve all production blockers before granting ENCIF final approval.',
+          error: `Resolve production blockers before approval: ${validation.blockers
+            .map((b) => `${b.label} (${b.fixLabel})`)
+            .join('; ')}`,
+          blockers: validation.blockers,
         });
       }
 
@@ -801,6 +889,76 @@ workspacesAndContentRouter.post(
       });
 
       return res.json({ variant: updated });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+// --- Archive Unpublished Draft (removes obsolete entries cleanly from active queue) ---
+
+workspacesAndContentRouter.post(
+  '/workspaces/:workspaceId/variants/:variantId/archive',
+  requireAuth,
+  requireCsrf,
+  requireWorkspaceCapability('content:manage_drafts'),
+  async (req, res, next) => {
+    try {
+      const { workspaceId, variantId } = req.params;
+      const existing = await prisma.channelVariant.findFirst({
+        where: { id: variantId, workspaceId },
+      });
+      if (!existing) {
+        return res.status(404).json({ error: 'Draft variant not found in this workspace.' });
+      }
+      if (existing.status === 'PUBLISHED_AUTO' || existing.status === 'PUBLISHED_MANUAL') {
+        return res.status(409).json({
+          error: 'Published posts cannot be archived.',
+        });
+      }
+      if (existing.status === 'ARCHIVED') {
+        return res.json({ variant: existing, cancelledJobsCount: 0 });
+      }
+
+      const result = await prisma.$transaction(async (tx) => {
+        const cancelled = await tx.publishJob.updateMany({
+          where: {
+            variantId: existing.id,
+            status: { in: ['QUEUED', 'RETRY_SCHEDULED'] },
+          },
+          data: {
+            status: 'CANCELLED',
+            lastErrorCode: 'VARIANT_ARCHIVED',
+            lastErrorMessage: `Cancelled automatically when draft was archived by ${req.authUser!.name}.`,
+          },
+        });
+
+        const variant = await tx.channelVariant.update({
+          where: { id: existing.id },
+          data: {
+            status: 'ARCHIVED',
+            encifApproved: false,
+            approvedVersion: null,
+            encifApprovedBy: null,
+            encifApprovedAt: null,
+            approvedByUserId: null,
+          },
+        });
+
+        await tx.variantComment.create({
+          data: {
+            variantId: existing.id,
+            workspaceId,
+            authorUserId: req.authUser!.id,
+            kind: 'APPROVAL_AUDIT',
+            body: `Draft archived by ${req.authUser!.name} and removed from the active queue (${cancelled.count} queued job(s) cancelled).`,
+          },
+        });
+
+        return { variant, cancelledJobsCount: cancelled.count };
+      });
+
+      return res.json(result);
     } catch (err) {
       return next(err);
     }
@@ -959,6 +1117,76 @@ workspacesAndContentRouter.post(
       });
 
       return res.json({ variant: updated });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+// --- Archive Unpublished Draft (removes obsolete entries cleanly from active queue) ---
+
+workspacesAndContentRouter.post(
+  '/workspaces/:workspaceId/variants/:variantId/archive',
+  requireAuth,
+  requireCsrf,
+  requireWorkspaceCapability('content:manage_drafts'),
+  async (req, res, next) => {
+    try {
+      const { workspaceId, variantId } = req.params;
+      const existing = await prisma.channelVariant.findFirst({
+        where: { id: variantId, workspaceId },
+      });
+      if (!existing) {
+        return res.status(404).json({ error: 'Draft variant not found in this workspace.' });
+      }
+      if (existing.status === 'PUBLISHED_AUTO' || existing.status === 'PUBLISHED_MANUAL') {
+        return res.status(409).json({
+          error: 'Published posts cannot be archived.',
+        });
+      }
+      if (existing.status === 'ARCHIVED') {
+        return res.json({ variant: existing, cancelledJobsCount: 0 });
+      }
+
+      const result = await prisma.$transaction(async (tx) => {
+        const cancelled = await tx.publishJob.updateMany({
+          where: {
+            variantId: existing.id,
+            status: { in: ['QUEUED', 'RETRY_SCHEDULED'] },
+          },
+          data: {
+            status: 'CANCELLED',
+            lastErrorCode: 'VARIANT_ARCHIVED',
+            lastErrorMessage: `Cancelled automatically when draft was archived by ${req.authUser!.name}.`,
+          },
+        });
+
+        const variant = await tx.channelVariant.update({
+          where: { id: existing.id },
+          data: {
+            status: 'ARCHIVED',
+            encifApproved: false,
+            approvedVersion: null,
+            encifApprovedBy: null,
+            encifApprovedAt: null,
+            approvedByUserId: null,
+          },
+        });
+
+        await tx.variantComment.create({
+          data: {
+            variantId: existing.id,
+            workspaceId,
+            authorUserId: req.authUser!.id,
+            kind: 'APPROVAL_AUDIT',
+            body: `Draft archived by ${req.authUser!.name} and removed from the active queue (${cancelled.count} queued job(s) cancelled).`,
+          },
+        });
+
+        return { variant, cancelledJobsCount: cancelled.count };
+      });
+
+      return res.json(result);
     } catch (err) {
       return next(err);
     }

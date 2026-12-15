@@ -165,6 +165,10 @@ export const VariantStatusPill: React.FC<{ status: VariantStatus | string }> = (
       label: 'Failed / Needs Review',
       cls: 'bg-rose-500/20 text-rose-300 border-rose-500/40',
     },
+    archived: {
+      label: 'Archived',
+      cls: 'bg-zinc-900 text-zinc-500 border-zinc-800',
+    },
   };
 
   const cfg = styles[key] ?? { label: status, cls: 'bg-zinc-800 text-zinc-300 border-zinc-700' };

@@ -30,7 +30,8 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   snapshot,
   onNavigate,
 }) => {
-  const { workspace, accounts, variants, publishJobs, workerHeartbeats } = snapshot;
+  const { workspace, accounts, publishJobs, workerHeartbeats } = snapshot;
+  const variants = snapshot.variants.filter((v) => v.status !== 'ARCHIVED');
   const tierKey = workspace.tier === 'TIER_550' ? 'tier_550' : 'tier_400';
   const tier = SERVICE_TIERS[tierKey];
 

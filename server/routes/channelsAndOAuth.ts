@@ -3,13 +3,21 @@ import { PlatformId } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '../prisma.js';
 import { requireAuth, requireCsrf, requireWorkspaceCapability } from '../auth.js';
-import { createPkcePair, encryptSecret, randomToken, sha256Hex } from '../crypto.js';
+import {
+  createPkcePair,
+  decryptSecret,
+  encryptSecret,
+  randomToken,
+  sha256Hex,
+} from '../crypto.js';
+import { resolveWorkspaceAccess } from '../rbac.js';
 import {
   buildProviderAuthorizeUrl,
+  discoverProviderDestinations,
   evaluatePublishEligibility,
-  exchangeAndVerifyProviderCode,
   getProviderCredentialStatus,
   PROVIDER_CATALOG,
+  VerifiedProviderDestination,
 } from '../oauthProviders.js';
 
 export const channelsAndOAuthRouter = Router();
@@ -66,6 +74,8 @@ channelsAndOAuthRouter.get(
           name: cfg.name,
           supportsOAuthFlow: cfg.supportsOAuthFlow,
           requiresPkce: cfg.requiresPkce,
+          supportsMultipleDestinations: cfg.supportsMultipleDestinations,
+          multiDestinationNote: cfg.multiDestinationNote,
           configured: credStatus.configured,
           missingEnvVars: credStatus.missingEnvVars,
           callbackUrl: credStatus.callbackUrl,
@@ -196,7 +206,7 @@ channelsAndOAuthRouter.post(
           userId: req.authUser!.id,
           codeVerifier: encryptedVerifier,
           redirectPath: '/?tab=channels',
-          expiresAt: new Date(Date.now() + 10 * 60 * 1000), // 10 min expiry
+          expiresAt: new Date(Date.now() + 10 * 60 * 1000),
         },
       });
 
@@ -212,8 +222,14 @@ channelsAndOAuthRouter.post(
   }
 );
 
-// Provider OAuth Callback — binds strictly to the initiating authenticated user & workspace
-channelsAndOAuthRouter.get('/oauth/:provider/callback', requireAuth, async (req, res, next) => {
+/**
+ * Provider OAuth Callback:
+ * - Verifies one-time CSRF state bound strictly to initiating user & workspace.
+ * - Discovers ALL eligible destinations without auto-selecting or saving ANY account.
+ * - Encrypts candidates into OAuthPendingSelection (10-minute TTL) and redirects to
+ *   the explicit destination picker / identity confirmation modal in the UI.
+ */
+channelsAndOAuthRouter.get('/oauth/:provider/callback', requireAuth, async (req, res) => {
   try {
     const platformId = slugToPlatformId(req.params.provider);
     if (!platformId) {
@@ -222,7 +238,10 @@ channelsAndOAuthRouter.get('/oauth/:provider/callback', requireAuth, async (req,
 
     const providerError = typeof req.query.error === 'string' ? req.query.error : null;
     if (providerError) {
-      const desc = typeof req.query.error_description === 'string' ? req.query.error_description : providerError;
+      const desc =
+        typeof req.query.error_description === 'string'
+          ? req.query.error_description
+          : providerError;
       return res.redirect(`/?tab=channels&oauthError=${encodeURIComponent(desc)}`);
     }
 
@@ -243,96 +262,295 @@ channelsAndOAuthRouter.get('/oauth/:provider/callback', requireAuth, async (req,
       return res.status(400).json({ error: 'Invalid, expired, or already-used OAuth state.' });
     }
 
-    // Strict user-binding check prevents OAuth CSRF / login-swap attacks
     if (oauthState.userId !== req.authUser!.id) {
       return res.status(403).json({
         error: 'OAuth callback user does not match the user who initiated this connection.',
       });
     }
 
-    // Consume state immediately (one-time use)
+    // Consume state atomically (one-time use)
     await prisma.oAuthState.update({
       where: { id: oauthState.id },
       data: { consumedAt: new Date() },
     });
 
-    const { decryptSecret } = await import('../crypto.js');
     const codeVerifier = oauthState.codeVerifier ? decryptSecret(oauthState.codeVerifier) : null;
+    const candidates = await discoverProviderDestinations(platformId, code, codeVerifier);
+    if (candidates.length === 0) {
+      return res.redirect(
+        `/?tab=channels&oauthError=${encodeURIComponent(
+          `No eligible ${PROVIDER_CATALOG[platformId].name} destinations were returned.`
+        )}`
+      );
+    }
 
-    const verified = await exchangeAndVerifyProviderCode(platformId, code, codeVerifier);
+    // Store encrypted candidates in OAuthPendingSelection — NEVER save ConnectedAccount before explicit user confirmation!
+    const rawSelectionToken = randomToken(32);
+    const tokenHash = sha256Hex(rawSelectionToken);
+    const encryptedPayload = encryptSecret(JSON.stringify({ candidates }));
 
-    const encryptedAccessToken = encryptSecret(verified.accessToken);
-    const encryptedRefreshToken = verified.refreshToken
-      ? encryptSecret(verified.refreshToken)
-      : null;
-
-    const existing = await prisma.connectedAccount.findFirst({
-      where: {
+    await prisma.oAuthPendingSelection.create({
+      data: {
+        tokenHash,
+        provider: platformId,
         workspaceId: oauthState.workspaceId,
-        platformId,
-        externalAccountId: verified.externalAccountId,
+        userId: oauthState.userId,
+        encryptedPayload,
+        expiresAt: new Date(Date.now() + 10 * 60 * 1000),
       },
     });
 
-    if (existing) {
-      await prisma.connectedAccount.update({
-        where: { id: existing.id },
-        data: {
-          displayName: verified.displayName,
-          handle: verified.handle,
-          accountType: verified.accountType,
-          connected: true,
-          verifiedLiveApi: true,
-          connectionState: 'CONNECTED',
-          publishingMode: 'AUTO_PUBLISH',
-          grantedScopes: verified.grantedScopes,
-          encryptedAccessToken,
-          encryptedRefreshToken,
-          tokenExpiresAt: verified.expiresAt ?? null,
-          blockerReason: verified.blockerReason,
-          providerMetadata: verified.providerMetadata as object,
-          lastCheckedAt: new Date(),
-          lastVerifiedAt: new Date(),
-        },
-      });
-    } else {
-      await prisma.connectedAccount.create({
-        data: {
-          workspaceId: oauthState.workspaceId,
-          platformId,
-          externalAccountId: verified.externalAccountId,
-          externalUsername: verified.handle,
-          displayName: verified.displayName,
-          handle: verified.handle,
-          accountType: verified.accountType,
-          connected: true,
-          verifiedLiveApi: true,
-          connectionState: 'CONNECTED',
-          publishingMode: 'AUTO_PUBLISH',
-          // Auto-publishing stays OFF by default until an ENCIF admin explicitly enables it
-          autoPublishEnabled: false,
-          grantedScopes: verified.grantedScopes,
-          encryptedAccessToken,
-          encryptedRefreshToken,
-          tokenExpiresAt: verified.expiresAt ?? null,
-          blockerReason: verified.blockerReason,
-          providerMetadata: verified.providerMetadata as object,
-          lastCheckedAt: new Date(),
-          lastVerifiedAt: new Date(),
-        },
-      });
-    }
-
     return res.redirect(
-      `/?tab=channels&oauthConnected=${encodeURIComponent(platformId)}&workspaceId=${encodeURIComponent(
-        oauthState.workspaceId
-      )}`
+      `/?tab=channels&oauthSelection=${encodeURIComponent(
+        rawSelectionToken
+      )}&workspaceId=${encodeURIComponent(oauthState.workspaceId)}`
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'OAuth verification failed.';
     return res.redirect(`/?tab=channels&oauthError=${encodeURIComponent(msg)}`);
   }
 });
+
+// Read sanitized pending destinations for explicit user picker / identity confirmation (ZERO tokens exposed!)
+channelsAndOAuthRouter.get('/oauth/pending/:selectionToken', requireAuth, async (req, res, next) => {
+  try {
+    const tokenHash = sha256Hex(req.params.selectionToken);
+    const pending = await prisma.oAuthPendingSelection.findUnique({
+      where: { tokenHash },
+      include: { workspace: { select: { id: true, name: true } } },
+    });
+    if (!pending) {
+      return res.status(404).json({ error: 'Pending OAuth selection not found.' });
+    }
+    if (pending.userId !== req.authUser!.id) {
+      return res.status(403).json({
+        error: 'This OAuth connection belongs to a different signed-in user.',
+      });
+    }
+    if (pending.consumedAt || pending.expiresAt.getTime() < Date.now()) {
+      return res.status(410).json({ error: 'Pending OAuth selection has expired or already been used.' });
+    }
+
+    const access = await resolveWorkspaceAccess(
+      req.authUser!.id,
+      req.authUser!.systemRole,
+      pending.workspaceId
+    );
+    if (!access?.capabilities['integrations:manage_live_oauth']) {
+      return res.status(403).json({ error: 'Permission denied for this workspace.' });
+    }
+
+    const decoded = JSON.parse(decryptSecret(pending.encryptedPayload)) as {
+      candidates: VerifiedProviderDestination[];
+    };
+
+    // Strip all tokens — only expose display identity metadata for picker/confirmation
+    const sanitizedCandidates = decoded.candidates.map((c) => ({
+      externalAccountId: c.externalAccountId,
+      displayName: c.displayName,
+      handle: c.handle,
+      accountType: c.accountType,
+      linkedContext: c.linkedContext || null,
+      grantedScopes: c.grantedScopes,
+      blockerReason: c.blockerReason,
+    }));
+
+    return res.json({
+      provider: pending.provider,
+      providerName: PROVIDER_CATALOG[pending.provider].name,
+      workspaceId: pending.workspaceId,
+      workspaceName: pending.workspace.name,
+      mode: sanitizedCandidates.length > 1 ? 'select_multiple' : 'confirm_single',
+      expiresAt: pending.expiresAt,
+      candidates: sanitizedCandidates,
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+const confirmSelectionSchema = z.object({
+  externalAccountId: z.string().min(1),
+});
+
+// Explicitly confirm and save ONLY the single destination chosen by the user for the bound workspace
+channelsAndOAuthRouter.post(
+  '/oauth/pending/:selectionToken/confirm',
+  requireAuth,
+  requireCsrf,
+  async (req, res, next) => {
+    try {
+      const parsed = confirmSelectionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'externalAccountId is required to confirm a destination.' });
+      }
+
+      const tokenHash = sha256Hex(req.params.selectionToken);
+      const pending = await prisma.oAuthPendingSelection.findUnique({ where: { tokenHash } });
+      if (!pending) {
+        return res.status(404).json({ error: 'Pending OAuth selection not found.' });
+      }
+      if (pending.userId !== req.authUser!.id) {
+        return res.status(403).json({
+          error: 'This OAuth selection belongs to a different user.',
+        });
+      }
+      if (pending.consumedAt || pending.expiresAt.getTime() < Date.now()) {
+        return res.status(410).json({ error: 'Pending OAuth selection has expired or already been consumed.' });
+      }
+
+      const access = await resolveWorkspaceAccess(
+        req.authUser!.id,
+        req.authUser!.systemRole,
+        pending.workspaceId
+      );
+      if (!access?.capabilities['integrations:manage_live_oauth']) {
+        return res.status(403).json({ error: 'Permission denied for this workspace.' });
+      }
+
+      const decoded = JSON.parse(decryptSecret(pending.encryptedPayload)) as {
+        candidates: VerifiedProviderDestination[];
+      };
+
+      const chosen = decoded.candidates.find(
+        (c) => c.externalAccountId === parsed.data.externalAccountId
+      );
+      if (!chosen) {
+        return res.status(400).json({
+          error: 'Selected destination is not in the verified OAuth candidate list.',
+        });
+      }
+
+      const encryptedAccessToken = encryptSecret(chosen.accessToken);
+      const encryptedRefreshToken = chosen.refreshToken
+        ? encryptSecret(chosen.refreshToken)
+        : null;
+      const tokenExpiresAt = chosen.expiresAtIso ? new Date(chosen.expiresAtIso) : null;
+
+      const saved = await prisma.$transaction(async (tx) => {
+        // Atomically consume pending selection so it cannot be replayed
+        const consumed = await tx.oAuthPendingSelection.updateMany({
+          where: { id: pending.id, consumedAt: null },
+          data: { consumedAt: new Date() },
+        });
+        if (consumed.count !== 1) {
+          throw new Error('PENDING_ALREADY_CONSUMED');
+        }
+
+        const existing = await tx.connectedAccount.findFirst({
+          where: {
+            workspaceId: pending.workspaceId,
+            platformId: pending.provider,
+            externalAccountId: chosen.externalAccountId,
+          },
+        });
+
+        const commonData = {
+          displayName: chosen.displayName,
+          handle: chosen.handle,
+          accountType: chosen.accountType,
+          connected: true,
+          verifiedLiveApi: true,
+          connectionState: 'CONNECTED' as const,
+          publishingMode: 'AUTO_PUBLISH' as const,
+          grantedScopes: chosen.grantedScopes,
+          encryptedAccessToken,
+          encryptedRefreshToken,
+          tokenExpiresAt,
+          blockerReason: chosen.blockerReason,
+          providerMetadata: chosen.providerMetadata as object,
+          lastCheckedAt: new Date(),
+          lastVerifiedAt: new Date(),
+        };
+
+        if (existing) {
+          return tx.connectedAccount.update({
+            where: { id: existing.id },
+            data: commonData,
+            select: {
+              id: true,
+              workspaceId: true,
+              platformId: true,
+              displayName: true,
+              handle: true,
+              accountType: true,
+              connectionState: true,
+              externalAccountId: true,
+              autoPublishEnabled: true,
+              grantedScopes: true,
+              blockerReason: true,
+              tokenExpiresAt: true,
+              lastVerifiedAt: true,
+            },
+          });
+        }
+
+        return tx.connectedAccount.create({
+          data: {
+            workspaceId: pending.workspaceId,
+            platformId: pending.provider,
+            externalAccountId: chosen.externalAccountId,
+            externalUsername: chosen.handle,
+            autoPublishEnabled: false, // Explicitly OFF by default
+            ...commonData,
+          },
+          select: {
+            id: true,
+            workspaceId: true,
+            platformId: true,
+            displayName: true,
+            handle: true,
+            accountType: true,
+            connectionState: true,
+            externalAccountId: true,
+            autoPublishEnabled: true,
+            grantedScopes: true,
+            blockerReason: true,
+            tokenExpiresAt: true,
+            lastVerifiedAt: true,
+          },
+        });
+      });
+
+      return res.status(201).json({
+        account: {
+          ...saved,
+          eligibility: evaluatePublishEligibility(saved),
+        },
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message === 'PENDING_ALREADY_CONSUMED') {
+        return res.status(410).json({ error: 'Pending OAuth selection was already used.' });
+      }
+      return next(err);
+    }
+  }
+);
+
+channelsAndOAuthRouter.post(
+  '/oauth/pending/:selectionToken/cancel',
+  requireAuth,
+  requireCsrf,
+  async (req, res, next) => {
+    try {
+      const tokenHash = sha256Hex(req.params.selectionToken);
+      const pending = await prisma.oAuthPendingSelection.findUnique({ where: { tokenHash } });
+      if (!pending) {
+        return res.status(404).json({ error: 'Pending OAuth selection not found.' });
+      }
+      if (pending.userId !== req.authUser!.id) {
+        return res.status(403).json({ error: 'Permission denied.' });
+      }
+      await prisma.oAuthPendingSelection.update({
+        where: { id: pending.id },
+        data: { consumedAt: new Date() },
+      });
+      return res.json({ ok: true });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
 
 // ENCIF Admin Only: explicitly enable/disable auto-publish on a verified CONNECTED account
 channelsAndOAuthRouter.patch(

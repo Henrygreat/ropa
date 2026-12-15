@@ -119,6 +119,7 @@ async function main() {
     const { createApp } = await import('../server/index.js');
     const { prisma } = await import('../server/prisma.js');
     const { encryptSecret } = await import('../server/crypto.js');
+    const { setOAuthFetchForTests } = await import('../server/oauthProviders.js');
     const { runSinglePollCycle } = await import('../worker/index.js');
 
     const app = createApp();
@@ -595,6 +596,265 @@ async function main() {
     pass(
       '11-channel honest states, OAuth PKCE/state binding & zero secret/fake-data leakage',
       '11 channels verified, missing creds=412, TikTok PKCE S256+encrypted verifier persisted, zero tokens or fake metrics in snapshot'
+    );
+
+    // T6: OAuth Multi-Destination Picker & Single-Identity Confirmation (Facebook 2 Pages, Instagram 2 Accounts, TikTok 1 Identity, LinkedIn Member+Org)
+    const mockJson = (payload: unknown, status = 200) =>
+      new Response(JSON.stringify(payload), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      });
+
+    // Helper to follow callback without auto-following redirect
+    const callCallback = async (jar: CookieJar, urlPath: string) => {
+      const res = await fetch(`${baseUrl}${urlPath}`, {
+        method: 'GET',
+        headers: { Cookie: jar.header() },
+        redirect: 'manual',
+      });
+      return { status: res.status, location: res.headers.get('location') || '' };
+    };
+
+    // 6A. Facebook with TWO eligible Pages -> MUST NOT auto-select; saves ONLY chosen Page #2
+    process.env.META_APP_ID = 'test-meta-app-id';
+    process.env.META_APP_SECRET = 'test-meta-app-secret';
+    setOAuthFetchForTests(async (input) => {
+      const u = String(input);
+      if (u.includes('/oauth/access_token')) {
+        return mockJson({ access_token: 'meta-user-token-secret', expires_in: 5184000 });
+      }
+      if (u.includes('/me/permissions')) {
+        return mockJson({
+          data: [
+            { permission: 'pages_show_list', status: 'granted' },
+            { permission: 'pages_read_engagement', status: 'granted' },
+            { permission: 'pages_manage_posts', status: 'granted' },
+            { permission: 'instagram_basic', status: 'granted' },
+            { permission: 'instagram_content_publish', status: 'granted' },
+          ],
+        });
+      }
+      if (u.includes('/me/accounts')) {
+        return mockJson({
+          data: [
+            {
+              id: 'fb_page_aurelia',
+              name: 'Aurelia Botanicals UK',
+              username: 'aureliabotanicalsuk',
+              access_token: 'page-token-secret-1',
+              instagram_business_account: {
+                id: 'ig_prof_1',
+                name: 'Aurelia Botanicals',
+                username: 'aurelia.botanicals',
+              },
+            },
+            {
+              id: 'fb_page_kestrel',
+              name: 'Aurelia Shoreditch Atelier',
+              username: 'aureliashoreditch',
+              access_token: 'page-token-secret-2',
+              instagram_business_account: {
+                id: 'ig_prof_2',
+                name: 'Aurelia Apothecary Studio',
+                username: 'aurelia.apothecary',
+              },
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected Meta URL in test: ${u}`);
+    });
+
+    const fbStart = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${ws1Id}/oauth/facebook/start`);
+    assert.equal(fbStart.status, 200);
+    const fbState = new URL(fbStart.json.authorizeUrl).searchParams.get('state')!;
+    const fbCb = await callCallback(adminJar, `/api/oauth/facebook/callback?code=fb-code-1&state=${encodeURIComponent(fbState)}`);
+    assert.equal(fbCb.status, 302);
+    const fbSelToken = new URL(fbCb.location, baseUrl).searchParams.get('oauthSelection')!;
+    assert.ok(fbSelToken.length > 10);
+
+    // ZERO Facebook accounts saved before explicit confirmation!
+    const fbCountBefore = await prisma.connectedAccount.count({ where: { workspaceId: ws1Id, platformId: 'FACEBOOK' } });
+    assert.equal(fbCountBefore, 0);
+
+    // Pending selection returns both Pages & zero tokens; another user is 403
+    const fbPending = await reqJson(baseUrl, adminJar, 'GET', `/api/oauth/pending/${fbSelToken}`);
+    assert.equal(fbPending.status, 200);
+    assert.equal(fbPending.json.mode, 'select_multiple');
+    assert.equal(fbPending.json.candidates.length, 2);
+    assert.ok(!JSON.stringify(fbPending.json).includes('page-token-secret'));
+
+    const fbOtherUser = await reqJson(baseUrl, reviewerJar, 'GET', `/api/oauth/pending/${fbSelToken}`);
+    assert.equal(fbOtherUser.status, 403);
+
+    const fbTampered = await reqJson(baseUrl, adminJar, 'POST', `/api/oauth/pending/${fbSelToken}/confirm`, {
+      externalAccountId: 'fb_page_not_in_list',
+    });
+    assert.equal(fbTampered.status, 400);
+
+    // Explicitly confirm ONLY Page #2
+    const fbConfirm = await reqJson(baseUrl, adminJar, 'POST', `/api/oauth/pending/${fbSelToken}/confirm`, {
+      externalAccountId: 'fb_page_kestrel',
+    });
+    assert.equal(fbConfirm.status, 201);
+    assert.equal(fbConfirm.json.account.externalAccountId, 'fb_page_kestrel');
+    assert.equal(fbConfirm.json.account.autoPublishEnabled, false);
+
+    const fbSavedRows = await prisma.connectedAccount.findMany({ where: { workspaceId: ws1Id, platformId: 'FACEBOOK' } });
+    assert.equal(fbSavedRows.length, 1);
+    assert.equal(fbSavedRows[0].externalAccountId, 'fb_page_kestrel');
+
+    // Replay of consumed selection token returns 410
+    const fbReplay = await reqJson(baseUrl, adminJar, 'POST', `/api/oauth/pending/${fbSelToken}/confirm`, {
+      externalAccountId: 'fb_page_aurelia',
+    });
+    assert.equal(fbReplay.status, 410);
+    pass(
+      'Facebook 2-Page OAuth picker & explicit confirmation',
+      '0 saved before confirm, 2 Pages returned (no tokens exposed), otherUser=403, tamperedId=400, ONLY Page #2 saved, replay=410'
+    );
+
+    // 6B. Instagram with TWO eligible Professional accounts -> MUST NOT auto-select; saves ONLY chosen IG #2
+    const igStart = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${ws1Id}/oauth/instagram/start`);
+    assert.equal(igStart.status, 200);
+    const igState = new URL(igStart.json.authorizeUrl).searchParams.get('state')!;
+    const igCb = await callCallback(adminJar, `/api/oauth/instagram/callback?code=ig-code-1&state=${encodeURIComponent(igState)}`);
+    assert.equal(igCb.status, 302);
+    const igSelToken = new URL(igCb.location, baseUrl).searchParams.get('oauthSelection')!;
+
+    assert.equal(
+      await prisma.connectedAccount.count({ where: { workspaceId: ws1Id, platformId: 'INSTAGRAM' } }),
+      0
+    );
+
+    const igPending = await reqJson(baseUrl, adminJar, 'GET', `/api/oauth/pending/${igSelToken}`);
+    assert.equal(igPending.status, 200);
+    assert.equal(igPending.json.mode, 'select_multiple');
+    assert.equal(igPending.json.candidates.length, 2);
+    assert.equal(igPending.json.candidates[0].handle, '@aurelia.botanicals');
+    assert.equal(igPending.json.candidates[1].handle, '@aurelia.apothecary');
+    assert.match(igPending.json.candidates[1].linkedContext, /Aurelia Shoreditch Atelier/);
+
+    const igConfirm = await reqJson(baseUrl, adminJar, 'POST', `/api/oauth/pending/${igSelToken}/confirm`, {
+      externalAccountId: 'ig_prof_2',
+    });
+    assert.equal(igConfirm.status, 201);
+    const igSavedRows = await prisma.connectedAccount.findMany({ where: { workspaceId: ws1Id, platformId: 'INSTAGRAM' } });
+    assert.equal(igSavedRows.length, 1);
+    assert.equal(igSavedRows[0].externalAccountId, 'ig_prof_2');
+    assert.equal(igSavedRows[0].handle, '@aurelia.apothecary');
+    pass(
+      'Instagram 2-Professional-Account OAuth picker & explicit confirmation',
+      '0 saved before confirm, 2 IG accounts with linked Page context returned, ONLY @aurelia.apothecary saved'
+    );
+    delete process.env.META_APP_ID;
+    delete process.env.META_APP_SECRET;
+
+    // 6C. TikTok single-identity confirmation (displays name + @handle before saving)
+    process.env.TIKTOK_CLIENT_KEY = 'test-tt-key';
+    process.env.TIKTOK_CLIENT_SECRET = 'test-tt-secret';
+    setOAuthFetchForTests(async (input) => {
+      const u = String(input);
+      if (u.includes('/v2/oauth/token/')) {
+        return mockJson({
+          access_token: 'tt-access-secret',
+          refresh_token: 'tt-refresh-secret',
+          expires_in: 86400,
+          scope: 'user.info.basic,video.publish',
+        });
+      }
+      if (u.includes('/v2/user/info/')) {
+        return mockJson({
+          data: {
+            user: {
+              open_id: 'tt_open_123',
+              display_name: 'Aurelia Studio',
+              username: 'aurelia.studio',
+            },
+          },
+        });
+      }
+      throw new Error(`Unexpected TikTok URL: ${u}`);
+    });
+
+    const ttStart2 = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${ws1Id}/oauth/tiktok/start`);
+    const ttState2 = new URL(ttStart2.json.authorizeUrl).searchParams.get('state')!;
+    const ttCb = await callCallback(adminJar, `/api/oauth/tiktok/callback?code=tt-code-1&state=${encodeURIComponent(ttState2)}`);
+    assert.equal(ttCb.status, 302);
+    const ttSelToken = new URL(ttCb.location, baseUrl).searchParams.get('oauthSelection')!;
+    assert.equal(await prisma.connectedAccount.count({ where: { workspaceId: ws1Id, platformId: 'TIKTOK' } }), 0);
+
+    const ttPending = await reqJson(baseUrl, adminJar, 'GET', `/api/oauth/pending/${ttSelToken}`);
+    assert.equal(ttPending.status, 200);
+    assert.equal(ttPending.json.mode, 'confirm_single');
+    assert.equal(ttPending.json.candidates[0].displayName, 'Aurelia Studio');
+    assert.equal(ttPending.json.candidates[0].handle, '@aurelia.studio');
+
+    const ttConfirm = await reqJson(baseUrl, adminJar, 'POST', `/api/oauth/pending/${ttSelToken}/confirm`, {
+      externalAccountId: 'tt_open_123',
+    });
+    assert.equal(ttConfirm.status, 201);
+    assert.equal(ttConfirm.json.account.handle, '@aurelia.studio');
+    delete process.env.TIKTOK_CLIENT_KEY;
+    delete process.env.TIKTOK_CLIENT_SECRET;
+
+    // 6D. LinkedIn multi-destination (Member Profile + Administered Company Page)
+    process.env.LINKEDIN_CLIENT_ID = 'test-li-id';
+    process.env.LINKEDIN_CLIENT_SECRET = 'test-li-secret';
+    process.env.LINKEDIN_INCLUDE_ORG_SCOPE = 'true';
+    setOAuthFetchForTests(async (input) => {
+      const u = String(input);
+      if (u.includes('/oauth/v2/accessToken')) {
+        return mockJson({
+          access_token: 'li-access-secret',
+          expires_in: 5184000,
+          scope: 'openid profile email w_member_social w_organization_social r_organization_social',
+        });
+      }
+      if (u.includes('/v2/userinfo')) {
+        return mockJson({ sub: 'member_99', name: 'Claire Mercer', email: 'claire@encif.co.uk' });
+      }
+      if (u.includes('/rest/organizationAcls')) {
+        return mockJson({
+          elements: [{ organization: 'urn:li:organization:998877' }],
+        });
+      }
+      if (u.includes('/rest/organizations/998877')) {
+        return mockJson({ localizedName: 'ENCIF Studio Ltd', vanityName: 'encif-studio' });
+      }
+      throw new Error(`Unexpected LinkedIn URL: ${u}`);
+    });
+
+    const liCountBefore = await prisma.connectedAccount.count({ where: { workspaceId: ws1Id, platformId: 'LINKEDIN' } });
+    const liStart = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${ws1Id}/oauth/linkedin/start`);
+    const liState = new URL(liStart.json.authorizeUrl).searchParams.get('state')!;
+    const liCb = await callCallback(adminJar, `/api/oauth/linkedin/callback?code=li-code-1&state=${encodeURIComponent(liState)}`);
+    assert.equal(liCb.status, 302);
+    const liSelToken = new URL(liCb.location, baseUrl).searchParams.get('oauthSelection')!;
+    assert.equal(
+      await prisma.connectedAccount.count({ where: { workspaceId: ws1Id, platformId: 'LINKEDIN' } }),
+      liCountBefore
+    );
+
+    const liPending = await reqJson(baseUrl, adminJar, 'GET', `/api/oauth/pending/${liSelToken}`);
+    assert.equal(liPending.status, 200);
+    assert.equal(liPending.json.mode, 'select_multiple');
+    assert.equal(liPending.json.candidates.length, 2);
+
+    const liConfirm = await reqJson(baseUrl, adminJar, 'POST', `/api/oauth/pending/${liSelToken}/confirm`, {
+      externalAccountId: 'urn:li:organization:998877',
+    });
+    assert.equal(liConfirm.status, 201);
+    assert.equal(liConfirm.json.account.displayName, 'ENCIF Studio Ltd');
+    assert.equal(liConfirm.json.account.externalAccountId, 'urn:li:organization:998877');
+
+    setOAuthFetchForTests(null);
+    delete process.env.LINKEDIN_CLIENT_ID;
+    delete process.env.LINKEDIN_CLIENT_SECRET;
+    delete process.env.LINKEDIN_INCLUDE_ORG_SCOPE;
+    pass(
+      'TikTok single-identity confirm & LinkedIn Member+Company Page picker',
+      'TikTok confirm_single showed name+@handle before save; LinkedIn select_multiple returned Member + Org and saved ONLY ENCIF Studio Ltd'
     );
 
     console.log('\nALL E2E PRODUCTION VERIFICATION CHECKS PASSED:', results.length);

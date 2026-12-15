@@ -97,11 +97,12 @@ model User {
   createdAt    DateTime   @default(now())
   updatedAt    DateTime   @updatedAt
 
-  sessions        Session[]
-  memberships     WorkspaceMembership[]
-  sentInvitations WorkspaceInvitation[] @relation("InvitedByUser")
-  oauthStates     OAuthState[]
-  comments        VariantComment[]
+  sessions         Session[]
+  memberships      WorkspaceMembership[]
+  sentInvitations  WorkspaceInvitation[]   @relation("InvitedByUser")
+  oauthStates      OAuthState[]
+  oauthPending     OAuthPendingSelection[]
+  comments         VariantComment[]
 }
 
 model Session {
@@ -141,6 +142,7 @@ model ClientWorkspace {
   comments     VariantComment[]
   interactions InboxInteraction[]
   oauthStates  OAuthState[]
+  oauthPending OAuthPendingSelection[]
 }
 
 model WorkspaceMembership {
@@ -226,6 +228,23 @@ model OAuthState {
   expiresAt    DateTime
   consumedAt   DateTime?
   createdAt    DateTime   @default(now())
+
+  workspace ClientWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user      User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, userId, provider])
+}
+
+model OAuthPendingSelection {
+  id               String     @id @default(cuid())
+  tokenHash        String     @unique
+  provider         PlatformId
+  workspaceId      String
+  userId           String
+  encryptedPayload String
+  expiresAt        DateTime
+  consumedAt       DateTime?
+  createdAt        DateTime   @default(now())
 
   workspace ClientWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   user      User            @relation(fields: [userId], references: [id], onDelete: Cascade)

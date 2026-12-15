@@ -68,6 +68,8 @@ export interface ApiChannelStatus {
   name: string;
   supportsOAuthFlow: boolean;
   requiresPkce: boolean;
+  supportsMultipleDestinations: boolean;
+  multiDestinationNote: string;
   configured: boolean;
   missingEnvVars: string[];
   callbackUrl: string;
@@ -77,6 +79,26 @@ export interface ApiChannelStatus {
   officialDocsUrl: string;
   accountRequirementNote: string;
   accounts: ApiAccount[];
+}
+
+export interface PendingOAuthCandidate {
+  externalAccountId: string;
+  displayName: string;
+  handle: string;
+  accountType: string;
+  linkedContext: string | null;
+  grantedScopes: string[];
+  blockerReason: string | null;
+}
+
+export interface PendingOAuthSelectionResponse {
+  provider: string;
+  providerName: string;
+  workspaceId: string;
+  workspaceName: string;
+  mode: 'select_multiple' | 'confirm_single';
+  expiresAt: string;
+  candidates: PendingOAuthCandidate[];
 }
 
 export interface ApiAsset {

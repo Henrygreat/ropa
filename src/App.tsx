@@ -22,6 +22,7 @@ import { CalendarAndQueue } from './components/CalendarAndQueue';
 import { ChannelCatalogView } from './components/ChannelCatalogView';
 import { ContentBankAndTiers } from './components/ContentBankAndTiers';
 import { MultiChannelComposer } from './components/MultiChannelComposer';
+import { OAuthConfirmModal } from './components/OAuthConfirmModal';
 import { OverviewDashboard } from './components/OverviewDashboard';
 import { TeamAccessView } from './components/TeamAccessView';
 import { SegmentedTickMeter } from './components/TelemetryWidgets';
@@ -42,6 +43,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
   const [toast, setToast] = useState<string | null>(null);
   const [loadingSnapshot, setLoadingSnapshot] = useState(false);
+  const [pendingOAuthToken, setPendingOAuthToken] = useState<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -55,7 +57,7 @@ export function App() {
     const params = new URLSearchParams(window.location.search);
     const tab = params.get('tab');
     const oauthErr = params.get('oauthError');
-    const oauthConnected = params.get('oauthConnected');
+    const oauthSelection = params.get('oauthSelection');
     const wsFromCallback = params.get('workspaceId');
     if (tab && ['overview', 'composer', 'calendar', 'channels', 'content', 'analytics', 'settings'].includes(tab)) {
       setActiveTab(tab as NavTab);
@@ -66,8 +68,9 @@ export function App() {
     if (oauthErr) {
       showToast(`Provider OAuth error: ${oauthErr}`);
       window.history.replaceState({}, '', '/');
-    } else if (oauthConnected) {
-      showToast(`Connected verified ${oauthConnected} account. Auto-publish remains OFF until enabled by ENCIF admin.`);
+    } else if (oauthSelection) {
+      setPendingOAuthToken(oauthSelection);
+      setActiveTab('channels');
       window.history.replaceState({}, '', '/');
     }
   }, [showToast]);
@@ -373,6 +376,22 @@ export function App() {
           </>
         )}
       </main>
+
+      {pendingOAuthToken && (
+        <OAuthConfirmModal
+          selectionToken={pendingOAuthToken}
+          onClose={() => setPendingOAuthToken(null)}
+          onError={(msg) => showToast(msg)}
+          onConfirmed={async (providerName, displayName, wsId) => {
+            setPendingOAuthToken(null);
+            setActiveWorkspaceId(wsId);
+            showToast(
+              `Confirmed and saved ${providerName} destination "${displayName}". Auto-publish remains OFF until enabled by ENCIF admin.`
+            );
+            await refreshSnapshot();
+          }}
+        />
+      )}
 
       {toast && (
         <div className="fixed bottom-5 right-5 z-50 max-w-md rounded-2xl bg-[#16161E] border border-[#323242] px-4 py-3 text-xs font-semibold text-white shadow-2xl flex items-center gap-2.5">

@@ -6,6 +6,8 @@ export interface ProviderOAuthConfig {
   name: string;
   supportsOAuthFlow: boolean;
   requiresPkce: boolean;
+  supportsMultipleDestinations: boolean;
+  multiDestinationNote: string;
   envKeys: {
     clientId: string;
     clientSecret: string;
@@ -25,6 +27,9 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     name: 'LinkedIn',
     supportsOAuthFlow: true,
     requiresPkce: false,
+    supportsMultipleDestinations: true,
+    multiDestinationNote:
+      'Returns the authenticated Member Profile plus any administered LinkedIn Company/Organization Pages when organization scopes are granted.',
     envKeys: {
       clientId: 'LINKEDIN_CLIENT_ID',
       clientSecret: 'LINKEDIN_CLIENT_SECRET',
@@ -44,6 +49,9 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     name: 'Instagram',
     supportsOAuthFlow: true,
     requiresPkce: false,
+    supportsMultipleDestinations: true,
+    multiDestinationNote:
+      'Meta Graph API via Facebook Login can return multiple Instagram Professional (Business/Creator) accounts linked across the user’s Facebook Pages.',
     envKeys: {
       clientId: 'META_APP_ID',
       clientSecret: 'META_APP_SECRET',
@@ -63,6 +71,9 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     name: 'Facebook',
     supportsOAuthFlow: true,
     requiresPkce: false,
+    supportsMultipleDestinations: true,
+    multiDestinationNote:
+      'Meta Pages API (/me/accounts) returns all Facebook Pages managed by the authorizing user; explicit Page selection is required.',
     envKeys: {
       clientId: 'META_APP_ID',
       clientSecret: 'META_APP_SECRET',
@@ -81,6 +92,9 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     name: 'TikTok',
     supportsOAuthFlow: true,
     requiresPkce: true,
+    supportsMultipleDestinations: false,
+    multiDestinationNote:
+      'Single creator identity (open_id) per OAuth grant; displays verified name and @handle for explicit confirmation before saving.',
     envKeys: {
       clientId: 'TIKTOK_CLIENT_KEY',
       clientSecret: 'TIKTOK_CLIENT_SECRET',
@@ -99,6 +113,9 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     name: 'YouTube',
     supportsOAuthFlow: false,
     requiresPkce: true,
+    supportsMultipleDestinations: true,
+    multiDestinationNote:
+      'A Google identity can manage multiple YouTube Brand Account channels; future OAuth integration requires a channel picker.',
     envKeys: {
       clientId: 'YOUTUBE_CLIENT_ID',
       clientSecret: 'YOUTUBE_CLIENT_SECRET',
@@ -117,6 +134,9 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     name: 'X',
     supportsOAuthFlow: false,
     requiresPkce: true,
+    supportsMultipleDestinations: false,
+    multiDestinationNote:
+      'Single X account per OAuth 2.0 grant; future OAuth integration requires single-identity confirmation.',
     envKeys: {
       clientId: 'X_CLIENT_ID',
       clientSecret: 'X_CLIENT_SECRET',
@@ -135,6 +155,9 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     name: 'Threads',
     supportsOAuthFlow: false,
     requiresPkce: false,
+    supportsMultipleDestinations: false,
+    multiDestinationNote:
+      'Single Threads profile per OAuth grant; future OAuth integration requires single-identity confirmation.',
     envKeys: {
       clientId: 'THREADS_APP_ID',
       clientSecret: 'THREADS_APP_SECRET',
@@ -144,7 +167,8 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     requiredReadScopes: ['threads_basic'],
     requiredPublishScopes: ['threads_content_publish'],
     officialDocsUrl: 'https://developers.facebook.com/docs/threads',
-    accountRequirementNote: 'Manual handoff supported. Live publishing requires Meta Threads API App Review.',
+    accountRequirementNote:
+      'Manual handoff supported. Live publishing requires Meta Threads API App Review.',
   },
   PINTEREST: {
     platformId: 'PINTEREST',
@@ -152,6 +176,9 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     name: 'Pinterest',
     supportsOAuthFlow: false,
     requiresPkce: false,
+    supportsMultipleDestinations: true,
+    multiDestinationNote:
+      'Single Pinterest account per OAuth grant, with multiple destination Boards (pins:write requires explicit target board selection).',
     envKeys: {
       clientId: 'PINTEREST_APP_ID',
       clientSecret: 'PINTEREST_APP_SECRET',
@@ -161,7 +188,8 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     requiredReadScopes: ['boards:read'],
     requiredPublishScopes: ['pins:write'],
     officialDocsUrl: 'https://developers.pinterest.com/docs/api/v5/pins-create',
-    accountRequirementNote: 'Manual handoff supported. Live Pin creation requires Pinterest API v5 Standard Access.',
+    accountRequirementNote:
+      'Manual handoff supported. Live Pin creation requires Pinterest API v5 Standard Access.',
   },
   BLUESKY: {
     platformId: 'BLUESKY',
@@ -169,6 +197,9 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     name: 'Bluesky',
     supportsOAuthFlow: false,
     requiresPkce: false,
+    supportsMultipleDestinations: false,
+    multiDestinationNote:
+      'Single AT Protocol DID/handle per authorization; requires single-identity confirmation before saving.',
     envKeys: {
       clientId: 'BLUESKY_SERVICE_URL',
       clientSecret: 'BLUESKY_APP_PASSWORD_POLICY',
@@ -178,7 +209,8 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     requiredReadScopes: ['atproto'],
     requiredPublishScopes: ['app.bsky.feed.post'],
     officialDocsUrl: 'https://docs.bsky.app/docs/tutorials/creating-a-post',
-    accountRequirementNote: 'Manual handoff supported. Live AT Protocol OAuth/DPoP integration planned.',
+    accountRequirementNote:
+      'Manual handoff supported. Live AT Protocol OAuth/DPoP integration planned.',
   },
   SNAPCHAT: {
     platformId: 'SNAPCHAT',
@@ -186,6 +218,9 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     name: 'Snapchat',
     supportsOAuthFlow: false,
     requiresPkce: false,
+    supportsMultipleDestinations: true,
+    multiDestinationNote:
+      'A Snap business user can manage multiple Public Profiles across Organizations; future API integration requires a profile picker.',
     envKeys: {
       clientId: 'SNAPCHAT_CLIENT_ID',
       clientSecret: 'SNAPCHAT_CLIENT_SECRET',
@@ -205,6 +240,9 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     name: 'Google Business Profile',
     supportsOAuthFlow: false,
     requiresPkce: false,
+    supportsMultipleDestinations: true,
+    multiDestinationNote:
+      'One Google user can manage multiple GBP Accounts and multiple physical Business Locations; future OAuth integration requires an account + location picker.',
     envKeys: {
       clientId: 'GOOGLE_BUSINESS_CLIENT_ID',
       clientSecret: 'GOOGLE_BUSINESS_CLIENT_SECRET',
@@ -295,18 +333,7 @@ export function buildProviderAuthorizeUrl(
       return `https://www.linkedin.com/oauth/v2/authorization?${params.toString()}`;
     }
 
-    case 'FACEBOOK': {
-      const scopes = [...cfg.requiredReadScopes, ...cfg.requiredPublishScopes];
-      const params = new URLSearchParams({
-        client_id: clientId,
-        redirect_uri: redirectUri,
-        state,
-        response_type: 'code',
-        scope: scopes.join(','),
-      });
-      return `https://www.facebook.com/v21.0/dialog/oauth?${params.toString()}`;
-    }
-
+    case 'FACEBOOK':
     case 'INSTAGRAM': {
       const scopes = [...cfg.requiredReadScopes, ...cfg.requiredPublishScopes];
       const params = new URLSearchParams({
@@ -338,38 +365,57 @@ export function buildProviderAuthorizeUrl(
   }
 }
 
-export interface VerifiedProviderConnection {
+export interface VerifiedProviderDestination {
   externalAccountId: string;
   displayName: string;
   handle: string;
   accountType: string;
+  linkedContext?: string; // e.g., Linked Facebook Page name for Instagram accounts
   accessToken: string;
   refreshToken?: string;
-  expiresAt?: Date;
+  expiresAtIso?: string;
   grantedScopes: string[];
   blockerReason: string | null;
   providerMetadata: Record<string, unknown>;
 }
 
+// Injectable fetch hook ONLY for NODE_ENV === 'test' deterministic OAuth callback tests
+let testFetchOverride: typeof fetch | null = null;
+export function setOAuthFetchForTests(fn: typeof fetch | null) {
+  if (process.env.NODE_ENV !== 'test') {
+    throw new Error('setOAuthFetchForTests may only be used when NODE_ENV === "test".');
+  }
+  testFetchOverride = fn;
+}
+
+function getProviderFetch(): typeof fetch {
+  if (process.env.NODE_ENV === 'test' && testFetchOverride) {
+    return testFetchOverride;
+  }
+  return fetch;
+}
+
 /**
- * Performs the real server-side OAuth code exchange and verifies provider identity & granted scopes.
+ * Performs the real server-side OAuth code exchange and discovers ALL eligible destinations
+ * for the authorizing user. NEVER auto-selects or saves a destination.
  */
-export async function exchangeAndVerifyProviderCode(
+export async function discoverProviderDestinations(
   platformId: PlatformId,
   code: string,
   codeVerifier?: string | null
-): Promise<VerifiedProviderConnection> {
+): Promise<VerifiedProviderDestination[]> {
   const cfg = PROVIDER_CATALOG[platformId];
   const clientId = process.env[cfg.envKeys.clientId]?.trim() || '';
   const clientSecret = process.env[cfg.envKeys.clientSecret]?.trim() || '';
   const redirectUri = getProviderCallbackUrl(platformId);
+  const httpFetch = getProviderFetch();
 
   if (!clientId || !clientSecret) {
     throw new Error(`Provider credentials missing for ${cfg.name}.`);
   }
 
   if (platformId === 'LINKEDIN') {
-    const tokenRes = await fetch('https://www.linkedin.com/oauth/v2/accessToken', {
+    const tokenRes = await httpFetch('https://www.linkedin.com/oauth/v2/accessToken', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
@@ -390,11 +436,14 @@ export async function exchangeAndVerifyProviderCode(
     }
 
     const accessToken = tokenJson.access_token;
+    const refreshToken =
+      typeof tokenJson.refresh_token === 'string' ? tokenJson.refresh_token : undefined;
     const expiresIn = Number(tokenJson.expires_in || 5184000);
+    const expiresAtIso = new Date(Date.now() + expiresIn * 1000).toISOString();
     const scopeStr = typeof tokenJson.scope === 'string' ? tokenJson.scope : '';
     const grantedScopes = scopeStr.split(/[\s,]+/).filter(Boolean);
 
-    const profileRes = await fetch('https://api.linkedin.com/v2/userinfo', {
+    const profileRes = await httpFetch('https://api.linkedin.com/v2/userinfo', {
       headers: { Authorization: `Bearer ${accessToken}` },
     });
     const profileJson = (await profileRes.json()) as Record<string, unknown>;
@@ -402,28 +451,104 @@ export async function exchangeAndVerifyProviderCode(
       throw new Error(`LinkedIn identity check failed (${profileRes.status}).`);
     }
 
-    const missingPublish = cfg.requiredPublishScopes.filter((s) => !grantedScopes.includes(s));
-    return {
-      externalAccountId: `urn:li:person:${profileJson.sub}`,
-      displayName: String(profileJson.name || 'LinkedIn Member'),
-      handle: String(profileJson.email || `linkedin:${profileJson.sub}`),
-      accountType: grantedScopes.includes('w_organization_social')
-        ? 'Member + Organization Admin'
-        : 'LinkedIn Member Profile',
-      accessToken,
-      refreshToken:
-        typeof tokenJson.refresh_token === 'string' ? tokenJson.refresh_token : undefined,
-      expiresAt: new Date(Date.now() + expiresIn * 1000),
-      grantedScopes,
-      blockerReason: missingPublish.length
-        ? `Missing publish scope(s): ${missingPublish.join(', ')}`
-        : null,
-      providerMetadata: {
-        sub: profileJson.sub,
-        emailVerified: Boolean(profileJson.email_verified),
-        linkedinVersion: '202601',
+    const memberMissing = ['w_member_social'].filter((s) => !grantedScopes.includes(s));
+    const destinations: VerifiedProviderDestination[] = [
+      {
+        externalAccountId: `urn:li:person:${profileJson.sub}`,
+        displayName: String(profileJson.name || 'LinkedIn Member'),
+        handle: String(profileJson.email || `urn:li:person:${profileJson.sub}`),
+        accountType: 'LinkedIn Member Profile',
+        linkedContext: 'Personal profile',
+        accessToken,
+        refreshToken,
+        expiresAtIso,
+        grantedScopes,
+        blockerReason: memberMissing.length
+          ? `Missing publish scope(s): ${memberMissing.join(', ')}`
+          : null,
+        providerMetadata: {
+          sub: profileJson.sub,
+          destinationKind: 'member',
+          linkedinVersion: '202601',
+        },
       },
-    };
+    ];
+
+    // If organization scopes were granted, also discover all administered LinkedIn Company Pages
+    if (
+      grantedScopes.includes('w_organization_social') ||
+      grantedScopes.includes('r_organization_social')
+    ) {
+      const aclRes = await httpFetch(
+        'https://api.linkedin.com/rest/organizationAcls?q=roleAssignee&role=ADMINISTRATOR&state=APPROVED',
+        {
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Linkedin-Version': '202601',
+            'X-Restli-Protocol-Version': '2.0.0',
+          },
+        }
+      );
+      if (aclRes.ok) {
+        const aclJson = (await aclRes.json()) as {
+          elements?: Array<{
+            organization?: string;
+            organizationName?: string;
+            vanityName?: string;
+          }>;
+        };
+        const orgMissing = ['w_organization_social'].filter((s) => !grantedScopes.includes(s));
+        for (const el of aclJson.elements || []) {
+          if (!el.organization) continue;
+          const orgId = el.organization.replace('urn:li:organization:', '');
+          let orgName = el.organizationName || `LinkedIn Organization ${orgId}`;
+          let vanity = el.vanityName || `company/${orgId}`;
+
+          if (!el.organizationName) {
+            const orgRes = await httpFetch(
+              `https://api.linkedin.com/rest/organizations/${encodeURIComponent(orgId)}`,
+              {
+                headers: {
+                  Authorization: `Bearer ${accessToken}`,
+                  'Linkedin-Version': '202601',
+                  'X-Restli-Protocol-Version': '2.0.0',
+                },
+              }
+            );
+            if (orgRes.ok) {
+              const orgData = (await orgRes.json()) as {
+                localizedName?: string;
+                vanityName?: string;
+              };
+              if (orgData.localizedName) orgName = orgData.localizedName;
+              if (orgData.vanityName) vanity = `company/${orgData.vanityName}`;
+            }
+          }
+
+          destinations.push({
+            externalAccountId: el.organization,
+            displayName: orgName,
+            handle: vanity,
+            accountType: 'LinkedIn Company Page',
+            linkedContext: `Administered by ${String(profileJson.name || 'authorized member')}`,
+            accessToken,
+            refreshToken,
+            expiresAtIso,
+            grantedScopes,
+            blockerReason: orgMissing.length
+              ? `Missing publish scope(s): ${orgMissing.join(', ')}`
+              : null,
+            providerMetadata: {
+              organizationUrn: el.organization,
+              destinationKind: 'organization',
+              linkedinVersion: '202601',
+            },
+          });
+        }
+      }
+    }
+
+    return destinations;
   }
 
   if (platformId === 'FACEBOOK' || platformId === 'INSTAGRAM') {
@@ -433,7 +558,7 @@ export async function exchangeAndVerifyProviderCode(
     tokenUrl.searchParams.set('redirect_uri', redirectUri);
     tokenUrl.searchParams.set('code', code);
 
-    const shortRes = await fetch(tokenUrl);
+    const shortRes = await httpFetch(tokenUrl);
     const shortJson = (await shortRes.json()) as Record<string, unknown>;
     if (!shortRes.ok || typeof shortJson.access_token !== 'string') {
       throw new Error(
@@ -447,16 +572,16 @@ export async function exchangeAndVerifyProviderCode(
     longUrl.searchParams.set('client_id', clientId);
     longUrl.searchParams.set('client_secret', clientSecret);
     longUrl.searchParams.set('fb_exchange_token', shortJson.access_token);
-    const longRes = await fetch(longUrl);
+    const longRes = await httpFetch(longUrl);
     const longJson = (await longRes.json()) as Record<string, unknown>;
     const userAccessToken =
       longRes.ok && typeof longJson.access_token === 'string'
         ? longJson.access_token
         : shortJson.access_token;
     const expiresIn = Number(longJson.expires_in || shortJson.expires_in || 5184000);
+    const expiresAtIso = new Date(Date.now() + expiresIn * 1000).toISOString();
 
-    // Check granted permissions live
-    const permsRes = await fetch(
+    const permsRes = await httpFetch(
       `https://graph.facebook.com/v21.0/me/permissions?access_token=${encodeURIComponent(
         userAccessToken
       )}`
@@ -468,9 +593,9 @@ export async function exchangeAndVerifyProviderCode(
       .filter((p) => p.status === 'granted')
       .map((p) => p.permission);
 
-    // Discover managed Facebook Pages & linked Instagram Professional Account
-    const pagesRes = await fetch(
-      `https://graph.facebook.com/v21.0/me/accounts?fields=id,name,access_token,instagram_business_account{id,username,name}&access_token=${encodeURIComponent(
+    // Discover ALL managed Facebook Pages & ALL linked Instagram Professional Accounts
+    const pagesRes = await httpFetch(
+      `https://graph.facebook.com/v21.0/me/accounts?fields=id,name,username,access_token,instagram_business_account{id,username,name}&access_token=${encodeURIComponent(
         userAccessToken
       )}`
     );
@@ -478,6 +603,7 @@ export async function exchangeAndVerifyProviderCode(
       data?: Array<{
         id: string;
         name: string;
+        username?: string;
         access_token?: string;
         instagram_business_account?: { id: string; username?: string; name?: string };
       }>;
@@ -485,57 +611,68 @@ export async function exchangeAndVerifyProviderCode(
     const pages = pagesJson.data || [];
 
     if (platformId === 'FACEBOOK') {
-      const page = pages[0];
-      if (!page) {
+      if (pages.length === 0) {
         throw new Error(
           'Connected Meta user has no accessible Facebook Pages. Grant pages_show_list and select at least one Page.'
         );
       }
       const missingPublish = cfg.requiredPublishScopes.filter((s) => !grantedScopes.includes(s));
-      return {
+      // Return EVERY eligible Facebook Page — NEVER auto-pick pages[0]!
+      return pages.map((page) => ({
         externalAccountId: page.id,
         displayName: page.name,
-        handle: `fb.com/${page.id}`,
+        handle: page.username ? `@${page.username}` : `fb.com/${page.id}`,
         accountType: 'Facebook Page',
+        linkedContext: `Page ID ${page.id}`,
         accessToken: page.access_token || userAccessToken,
-        expiresAt: new Date(Date.now() + expiresIn * 1000),
+        expiresAtIso,
         grantedScopes,
         blockerReason: missingPublish.length
           ? `Missing Meta permission(s): ${missingPublish.join(', ')}`
           : null,
-        providerMetadata: { pageCount: pages.length, pageId: page.id },
-      };
+        providerMetadata: { pageId: page.id, totalDiscoveredPages: pages.length },
+      }));
     }
 
-    // Instagram Professional account
-    const pageWithIg = pages.find((p) => p.instagram_business_account?.id);
-    if (!pageWithIg?.instagram_business_account) {
+    // Instagram Professional accounts: return EVERY linked IG Professional account — NEVER auto-pick the first!
+    const igDestinations: VerifiedProviderDestination[] = [];
+    const seenIgIds = new Set<string>();
+    const missingPublish = cfg.requiredPublishScopes.filter((s) => !grantedScopes.includes(s));
+
+    for (const page of pages) {
+      const ig = page.instagram_business_account;
+      if (!ig?.id || seenIgIds.has(ig.id)) continue;
+      seenIgIds.add(ig.id);
+      igDestinations.push({
+        externalAccountId: ig.id,
+        displayName: ig.name || (ig.username ? `@${ig.username}` : `Instagram ${ig.id}`),
+        handle: ig.username ? `@${ig.username}` : ig.id,
+        accountType: 'Instagram Professional',
+        linkedContext: `Linked Facebook Page: ${page.name}`,
+        accessToken: page.access_token || userAccessToken,
+        expiresAtIso,
+        grantedScopes,
+        blockerReason: missingPublish.length
+          ? `Missing Meta permission(s): ${missingPublish.join(', ')}`
+          : null,
+        providerMetadata: {
+          igUserId: ig.id,
+          linkedFacebookPageId: page.id,
+          linkedFacebookPageName: page.name,
+        },
+      });
+    }
+
+    if (igDestinations.length === 0) {
       throw new Error(
         'No Instagram Professional (Business/Creator) account linked to an authorized Facebook Page was found.'
       );
     }
-    const ig = pageWithIg.instagram_business_account;
-    const missingPublish = cfg.requiredPublishScopes.filter((s) => !grantedScopes.includes(s));
-    return {
-      externalAccountId: ig.id,
-      displayName: ig.name || (ig.username ? `@${ig.username}` : 'Instagram Professional'),
-      handle: ig.username ? `@${ig.username}` : ig.id,
-      accountType: 'Instagram Professional',
-      accessToken: pageWithIg.access_token || userAccessToken,
-      expiresAt: new Date(Date.now() + expiresIn * 1000),
-      grantedScopes,
-      blockerReason: missingPublish.length
-        ? `Missing Meta permission(s): ${missingPublish.join(', ')}`
-        : null,
-      providerMetadata: {
-        linkedFacebookPageId: pageWithIg.id,
-        igUserId: ig.id,
-      },
-    };
+    return igDestinations;
   }
 
   if (platformId === 'TIKTOK') {
-    const tokenRes = await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
+    const tokenRes = await httpFetch('https://open.tiktokapis.com/v2/oauth/token/', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
@@ -559,12 +696,13 @@ export async function exchangeAndVerifyProviderCode(
     const refreshToken =
       typeof tokenJson.refresh_token === 'string' ? tokenJson.refresh_token : undefined;
     const expiresIn = Number(tokenJson.expires_in || 86400);
+    const expiresAtIso = new Date(Date.now() + expiresIn * 1000).toISOString();
     const grantedScopes =
       typeof tokenJson.scope === 'string'
         ? tokenJson.scope.split(/[\s,]+/).filter(Boolean)
         : [];
 
-    const userRes = await fetch(
+    const userRes = await httpFetch(
       'https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,username',
       {
         headers: { Authorization: `Bearer ${accessToken}` },
@@ -579,20 +717,23 @@ export async function exchangeAndVerifyProviderCode(
     }
 
     const missingPublish = cfg.requiredPublishScopes.filter((s) => !grantedScopes.includes(s));
-    return {
-      externalAccountId: ttUser.open_id,
-      displayName: ttUser.display_name || ttUser.username || 'TikTok Creator',
-      handle: ttUser.username ? `@${ttUser.username}` : ttUser.open_id,
-      accountType: 'TikTok Account',
-      accessToken,
-      refreshToken,
-      expiresAt: new Date(Date.now() + expiresIn * 1000),
-      grantedScopes,
-      blockerReason: missingPublish.length
-        ? `Missing TikTok scope(s): ${missingPublish.join(', ')}`
-        : 'Note: unaudited TikTok apps publish as SELF_ONLY until TikTok Content Posting API audit approval.',
-      providerMetadata: { openId: ttUser.open_id },
-    };
+    return [
+      {
+        externalAccountId: ttUser.open_id,
+        displayName: ttUser.display_name || ttUser.username || 'TikTok Creator',
+        handle: ttUser.username ? `@${ttUser.username}` : ttUser.open_id,
+        accountType: 'TikTok Creator Account',
+        linkedContext: 'Single authorized TikTok identity',
+        accessToken,
+        refreshToken,
+        expiresAtIso,
+        grantedScopes,
+        blockerReason: missingPublish.length
+          ? `Missing TikTok scope(s): ${missingPublish.join(', ')}`
+          : 'Note: unaudited TikTok apps publish as SELF_ONLY until TikTok Content Posting API audit approval.',
+        providerMetadata: { openId: ttUser.open_id },
+      },
+    ];
   }
 
   throw new Error(`OAuth exchange is not implemented for ${platformId}.`);
@@ -655,7 +796,8 @@ export function evaluatePublishEligibility(account: {
   if (reasons.length > 0) {
     return {
       eligibleForAutoPublish: false,
-      statusLabel: missingPublishScopes.length > 0 ? 'Missing Publish Scope' : 'Auto-Publish Disabled',
+      statusLabel:
+        missingPublishScopes.length > 0 ? 'Missing Publish Scope' : 'Auto-Publish Disabled',
       reasons,
     };
   }

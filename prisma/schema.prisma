@@ -125,6 +125,12 @@ model ClientWorkspace {
   name                   String
   industry               String
   website                String?
+  timezone               String      @default("Europe/London")
+  brandTone              String?
+  brandAudience          String?
+  brandLocation          String?
+  approvedFacts          String[]    @default([])
+  examplePosts           String[]    @default([])
   tier                   ServiceTier @default(TIER_400)
   monthlyPostAllowance   Int         @default(12)
   encifApprovalMandatory Boolean     @default(true)
@@ -314,6 +320,7 @@ model ChannelVariant {
   targetUrl               String?
   assetIds                String[]
   scheduledFor            DateTime
+  publishedAt             DateTime?
   status                  VariantStatus @default(DRAFT)
   contentVersion          Int           @default(1)
   approvedVersion         Int?

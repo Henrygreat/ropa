@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CalendarClock,
@@ -7,6 +7,7 @@ import {
   Film,
   Image as ImageIcon,
   Layers,
+  MapPin,
   Send,
   ShieldAlert,
   ShieldCheck,
@@ -14,17 +15,16 @@ import {
   Upload,
   Wand2,
 } from 'lucide-react';
+import { generateBrandAdaptedDraft } from '../adapters/brandGenerator';
 import { adapterRegistry } from '../adapters/registry';
+import { evaluateProductionFlags } from '../adapters/validation';
 import {
-  ApiAccount,
   ApiAsset,
   apiRequest,
   WorkspaceSnapshot,
 } from '../api/client';
 import {
-  CampaignBrief,
   ChannelVariant,
-  ConnectedAccount,
   ContentAsset,
   PlatformId,
 } from '../types/rupa';
@@ -58,31 +58,6 @@ function apiAssetToLocal(a: ApiAsset): ContentAsset {
   };
 }
 
-function apiAccountToLocal(a: ApiAccount): ConnectedAccount {
-  return {
-    id: a.id,
-    workspaceId: a.workspaceId,
-    platformId: a.platformId.toLowerCase() as PlatformId,
-    displayName: a.displayName,
-    handle: a.handle,
-    accountType: a.accountType,
-    connected: a.connectionState === 'CONNECTED',
-    verifiedLiveApi: a.connectionState === 'CONNECTED',
-    grantedScopes: a.grantedScopes,
-    publishingMode:
-      a.connectionState === 'CONNECTED' && a.eligibility.eligibleForAutoPublish
-        ? 'auto_publish'
-        : a.connectionState === 'MANUAL_ONLY'
-        ? 'manual_publishing'
-        : 'connection_required',
-    followersCount: 0,
-    followersDeltaPct: 0,
-    sparkline: [],
-    lastCheckedAt: a.lastVerifiedAt || '',
-    connectionNote: a.blockerReason || '',
-  };
-}
-
 export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
   snapshot,
   onRefreshSnapshot,
@@ -93,19 +68,31 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
   const canManageDrafts = Boolean(permissions.capabilities['content:manage_drafts']);
 
   const [title, setTitle] = useState('');
-  const [objective, setObjective] = useState('Drive qualified client enquiries');
+  const [objective, setObjective] = useState('');
   const [coreIdea, setCoreIdea] = useState('');
-  const [targetAudience, setTargetAudience] = useState('Clients & partners');
+  const [targetAudience, setTargetAudience] = useState(workspace.brandAudience || '');
   const [takeawaysText, setTakeawaysText] = useState('');
-  const [callToAction, setCallToAction] = useState('Book a consultation');
-  const [landingUrl, setLandingUrl] = useState(workspace.website || 'https://example.com');
+  const [callToAction, setCallToAction] = useState('');
+  const [landingUrl, setLandingUrl] = useState(workspace.website || '');
   const [selectedAssetIds, setSelectedAssetIds] = useState<string[]>([]);
   const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>(() =>
     accounts.slice(0, 5).map((a) => a.id)
   );
   const [draftVariants, setDraftVariants] = useState<ChannelVariant[]>([]);
   const [activeVariantId, setActiveVariantId] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  // Sync workspace defaults cleanly when switching workspaces
+  useEffect(() => {
+    setTargetAudience(workspace.brandAudience || '');
+    setLandingUrl(workspace.website || '');
+    setSelectedAccountIds(accounts.slice(0, 5).map((a) => a.id));
+    setSelectedAssetIds([]);
+    setDraftVariants([]);
+    setActiveVariantId(null);
+    setStatusMessage(null);
+  }, [workspace.id]);
 
   const localAssets = useMemo(() => assets.map(apiAssetToLocal), [assets]);
 
@@ -121,7 +108,7 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
         { method: 'POST', body: fd }
       );
       setSelectedAssetIds((prev) => [...prev, res.asset.id]);
-      onNotify(`Uploaded "${file.name}" to workspace storage.`);
+      onNotify(`Uploaded "${file.name}" to ${workspace.name}.`);
       await onRefreshSnapshot();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Media upload failed.');
@@ -132,76 +119,117 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
 
   const handleGenerateDrafts = () => {
     if (!title.trim() || !coreIdea.trim()) {
-      onNotify('Enter a Campaign Title and Core Idea before generating channel drafts.');
+      onNotify('Enter a campaign title and core message before generating drafts.');
       return;
     }
     if (selectedAccountIds.length === 0) {
-      onNotify('Select at least one destination account (add one in Channels if none exist).');
+      onNotify('Select at least one destination account first.');
       return;
     }
 
-    const brief: CampaignBrief = {
-      id: `camp-draft-${Date.now()}`,
-      workspaceId: workspace.id,
-      title: title.trim(),
-      objective: objective.trim(),
-      coreIdea: coreIdea.trim(),
-      targetAudience: targetAudience.trim(),
-      keyTakeaways: takeawaysText
-        .split('\n')
-        .map((s) => s.trim())
-        .filter(Boolean),
-      callToAction: callToAction.trim(),
-      landingUrl: landingUrl.trim(),
-      utmCampaign: title
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '_')
-        .slice(0, 32),
-      primaryAssetIds: selectedAssetIds,
-      createdAt: new Date().toISOString(),
-      createdBy: workspace.encifApprovalLead,
-    };
+    const utmSlug = title
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .slice(0, 32);
+    const takeaways = takeawaysText
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean);
 
     const attached = localAssets.filter((a) => selectedAssetIds.includes(a.id));
     const generated: ChannelVariant[] = selectedAccountIds
       .map((accId, idx) => {
         const apiAcc = accounts.find((a) => a.id === accId);
         if (!apiAcc) return null;
-        const localAcc = apiAccountToLocal(apiAcc);
-        const adapter = adapterRegistry.get(localAcc.platformId);
-        const fmt = adapter.getAvailableFormats(localAcc)[0] ?? adapter.defaultFormats[0];
+        const pid = apiAcc.platformId.toLowerCase() as PlatformId;
+        const adapter = adapterRegistry.get(pid);
+        const fmt = adapter.defaultFormats[0];
         const scheduled = new Date(Date.now() + (idx + 2) * 3600 * 1000)
           .toISOString()
           .slice(0, 16);
-        const draft = adapter.generateDraft(brief, localAcc, fmt.id, attached, scheduled);
-        return { ...draft, id: `local-var-${Date.now()}-${idx}` };
+
+        const brandDraft = generateBrandAdaptedDraft({
+          brand: workspace,
+          brief: {
+            title: title.trim(),
+            objective: objective.trim(),
+            coreIdea: coreIdea.trim(),
+            targetAudience: targetAudience.trim(),
+            keyTakeaways: takeaways,
+            callToAction: callToAction.trim(),
+            landingUrl: landingUrl.trim(),
+            utmCampaign: utmSlug,
+          },
+          platformId: pid,
+          formatId: fmt.id,
+          maxCaptionChars: fmt.maxCaptionChars,
+          maxHashtags: fmt.maxHashtags,
+          accountDisplayName: apiAcc.displayName,
+        });
+
+        const flags = evaluateProductionFlags(fmt, attached);
+        const hasBlocker = flags.some((f) => f.severity === 'blocker' && !f.resolved);
+
+        return {
+          id: `local-var-${Date.now()}-${idx}`,
+          campaignId: `camp-draft-${Date.now()}`,
+          workspaceId: workspace.id,
+          platformId: pid,
+          accountId: apiAcc.id,
+          formatId: fmt.id,
+          headline: brandDraft.headline,
+          caption: brandDraft.caption,
+          hashtags: brandDraft.hashtags,
+          ctaText: brandDraft.ctaText,
+          targetUrl: brandDraft.targetUrl,
+          assetIds: attached.map((a) => a.id),
+          scheduledFor: scheduled,
+          status: hasBlocker ? 'needs_production' : 'draft',
+          encifApproved: false,
+          productionFlags: flags,
+          manualHandoff: { downloadedAssetCount: 0 },
+          queue: {
+            idempotencyKey: `draft:${apiAcc.id}:${fmt.id}:${Date.now()}`,
+            attemptCount: 0,
+          },
+        } as ChannelVariant;
       })
       .filter((v): v is ChannelVariant => v !== null);
 
     setDraftVariants(generated);
     setActiveVariantId(generated[0]?.id ?? null);
-    onNotify(`Adapted brief into ${generated.length} channel-native draft(s). Review and persist to PostgreSQL.`);
+    const plainFeedback =
+      generated.length === 1
+        ? '1 draft ready to review. Save it to add it to Calendar & Queue.'
+        : `${generated.length} drafts ready to review. Save them to add them to Calendar & Queue.`;
+    setStatusMessage(plainFeedback);
+    onNotify(plainFeedback);
   };
 
   const activeVariant =
     draftVariants.find((v) => v.id === activeVariantId) ?? draftVariants[0] ?? null;
+  const activeAccount = activeVariant
+    ? accounts.find((a) => a.id === activeVariant.accountId)
+    : null;
+  const activeAdapter = activeVariant ? adapterRegistry.get(activeVariant.platformId) : null;
 
   const updateVariant = (id: string, fn: (v: ChannelVariant) => ChannelVariant) => {
     setDraftVariants((prev) =>
       prev.map((v) => {
         if (v.id !== id) return v;
         const next = fn(v);
-        const apiAcc = accounts.find((a) => a.id === next.accountId);
-        if (!apiAcc) return next;
-        const localAcc = apiAccountToLocal(apiAcc);
-        const adapter = adapterRegistry.get(localAcc.platformId);
+        const adapter = adapterRegistry.get(next.platformId);
+        const fmt =
+          adapter.defaultFormats.find((f) => f.id === next.formatId) ??
+          adapter.defaultFormats[0];
         const attached = localAssets.filter((a) => next.assetIds.includes(a.id));
-        const val = adapter.validateVariant(next, localAcc, attached);
+        const flags = evaluateProductionFlags(fmt, attached);
+        const hasBlocker = flags.some((f) => f.severity === 'blocker' && !f.resolved);
         return {
           ...next,
-          productionFlags: val.productionFlags,
-          status: val.isValidForScheduling ? 'draft' : 'needs_production',
+          productionFlags: flags,
+          status: hasBlocker ? 'needs_production' : 'draft',
         };
       })
     );
@@ -215,14 +243,14 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
         method: 'POST',
         body: JSON.stringify({
           title: title.trim() || 'Campaign',
-          objective: objective.trim(),
+          objective: objective.trim() || 'Campaign update',
           coreIdea: coreIdea.trim(),
-          targetAudience: targetAudience.trim(),
+          targetAudience: targetAudience.trim() || workspace.brandAudience || 'Audience',
           keyTakeaways: takeawaysText
             .split('\n')
             .map((s) => s.trim())
             .filter(Boolean),
-          callToAction: callToAction.trim(),
+          callToAction: callToAction.trim() || 'Learn more',
           landingUrl: landingUrl.trim(),
           utmCampaign: title
             .trim()
@@ -245,11 +273,13 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
           })),
         }),
       });
+      const count = draftVariants.length;
       setDraftVariants([]);
+      setStatusMessage(null);
       onNotify(
         submitForApproval
-          ? 'Saved campaign & submitted drafts to PostgreSQL for ENCIF final approval.'
-          : 'Saved campaign & drafts to PostgreSQL.'
+          ? `Saved ${count} draft${count === 1 ? '' : 's'} to Calendar & Queue for ENCIF approval.`
+          : `Saved ${count} draft${count === 1 ? '' : 's'} to Calendar & Queue.`
       );
       await onRefreshSnapshot();
       onNavigate('calendar');
@@ -281,22 +311,72 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
       <div className="rounded-[22px] bg-[#111115] border border-[#22222B] p-5 flex flex-wrap items-center justify-between gap-4">
         <div>
           <span className="px-2.5 py-0.5 rounded-full bg-[#EE4216]/20 border border-[#EE4216]/40 text-[#FF7652] text-[11px] font-bold">
-            CREATE ONCE · ADAPT BY CHANNEL · POSTGRESQL PERSISTED
+            BRAND-PROFILE COMPOSER · {workspace.name.toUpperCase()}
           </span>
           <h2 className="mt-1.5 text-xl font-extrabold text-white">
-            Multi-Channel Campaign Composer — {workspace.name}
+            Multi-Channel Campaign Composer
           </h2>
+          <p className="text-xs text-zinc-400 mt-0.5">
+            Generates channel captions and editable hashtags from {workspace.name}’s brand profile and your campaign brief.
+          </p>
         </div>
 
         <button
           type="button"
           onClick={handleGenerateDrafts}
-          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#EE4216] hover:bg-[#FF5226] text-white text-xs font-extrabold"
+          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#EE4216] hover:bg-[#FF5226] text-white text-xs font-extrabold shadow-lg shadow-[#EE4216]/25"
         >
           <Wand2 className="w-4 h-4" />
-          Adapt to {selectedAccountIds.length} Account(s)
+          Generate Drafts
         </button>
       </div>
+
+      {/* Active Client Brand Profile Context Strip */}
+      <div className="rounded-2xl bg-[#14141A] border border-[#242430] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-zinc-300">
+          <span>
+            <strong className="text-white">Brand Profile:</strong> {workspace.industry}
+          </span>
+          {workspace.brandLocation && (
+            <span className="inline-flex items-center gap-1 text-zinc-300">
+              <MapPin className="w-3.5 h-3.5 text-[#F5C518]" /> {workspace.brandLocation}
+            </span>
+          )}
+          {workspace.brandTone && (
+            <span>
+              <strong className="text-zinc-400">Tone:</strong> {workspace.brandTone}
+            </span>
+          )}
+          <span>
+            <strong className="text-zinc-400">Approved facts:</strong>{' '}
+            {workspace.approvedFacts.length}
+          </span>
+          <span className="font-mono text-[11px] text-zinc-400">TZ: {workspace.timezone}</span>
+        </div>
+        <button
+          type="button"
+          onClick={() => onNavigate('content')}
+          className="text-[11px] font-bold text-[#F5C518] hover:underline shrink-0"
+        >
+          Edit Brand Profile
+        </button>
+      </div>
+
+      {statusMessage && (
+        <div className="rounded-2xl bg-[#4ADE80]/12 border border-[#4ADE80]/35 px-4 py-3 flex items-center justify-between gap-3 text-xs text-[#86EFAC]">
+          <span className="inline-flex items-center gap-2 font-bold">
+            <Sparkles className="w-4 h-4 text-[#4ADE80] shrink-0" />
+            {statusMessage}
+          </span>
+          <button
+            type="button"
+            onClick={() => setStatusMessage(null)}
+            className="text-zinc-400 hover:text-white font-bold"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
         {/* Step 1: Brief & Media */}
@@ -328,17 +408,18 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
               <input
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                placeholder="e.g. Q1 Product Launch"
+                placeholder="e.g. Sunday Service Invitation"
                 className="w-full rounded-xl bg-[#17171D] border border-[#282833] px-3.5 py-2.5 text-sm text-white"
               />
             </div>
             <div>
               <label className="block text-[11px] font-semibold uppercase text-zinc-400 mb-1">
-                Target Audience
+                Target Audience (from Brand Profile)
               </label>
               <input
                 value={targetAudience}
                 onChange={(e) => setTargetAudience(e.target.value)}
+                placeholder="Who is this post for?"
                 className="w-full rounded-xl bg-[#17171D] border border-[#282833] px-3.5 py-2.5 text-sm text-white"
               />
             </div>
@@ -346,13 +427,13 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
 
           <div>
             <label className="block text-[11px] font-semibold uppercase text-zinc-400 mb-1">
-              Core Idea / Message
+              Core Message
             </label>
             <textarea
               rows={3}
               value={coreIdea}
               onChange={(e) => setCoreIdea(e.target.value)}
-              placeholder="Describe the core announcement or campaign angle..."
+              placeholder="Write the key announcement, event details, or story..."
               className="w-full rounded-xl bg-[#17171D] border border-[#282833] px-3.5 py-2.5 text-sm text-white"
             />
           </div>
@@ -360,34 +441,36 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div>
               <label className="block text-[11px] font-semibold uppercase text-zinc-400 mb-1">
-                Key Takeaways (1 per line)
+                Key Details / Takeaways (1 per line, optional)
               </label>
               <textarea
                 rows={3}
                 value={takeawaysText}
                 onChange={(e) => setTakeawaysText(e.target.value)}
-                placeholder="Takeaway 1&#10;Takeaway 2"
+                placeholder="Optional bullet points..."
                 className="w-full rounded-xl bg-[#17171D] border border-[#282833] px-3.5 py-2 text-xs text-zinc-200"
               />
             </div>
             <div className="space-y-3">
               <div>
                 <label className="block text-[11px] font-semibold uppercase text-zinc-400 mb-1">
-                  Call to Action
+                  Call to Action (optional)
                 </label>
                 <input
                   value={callToAction}
                   onChange={(e) => setCallToAction(e.target.value)}
+                  placeholder="e.g. Join us this Sunday at 10am"
                   className="w-full rounded-xl bg-[#17171D] border border-[#282833] px-3.5 py-2 text-xs text-white"
                 />
               </div>
               <div>
                 <label className="block text-[11px] font-semibold uppercase text-zinc-400 mb-1">
-                  Landing URL (Auto-UTM)
+                  Destination Link (optional)
                 </label>
                 <input
                   value={landingUrl}
                   onChange={(e) => setLandingUrl(e.target.value)}
+                  placeholder="https://..."
                   className="w-full rounded-xl bg-[#17171D] border border-[#282833] px-3.5 py-2 text-xs text-zinc-200 font-mono"
                 />
               </div>
@@ -396,7 +479,7 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
 
           <div className="pt-2 border-t border-[#1E1E26]">
             <p className="text-[11px] font-bold uppercase text-zinc-400 mb-2">
-              Content Bank Assets ({selectedAssetIds.length} attached)
+              Content Bank Media ({selectedAssetIds.length} attached)
             </p>
             {assets.length === 0 ? (
               <p className="text-xs text-zinc-500">
@@ -437,15 +520,18 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
           </div>
         </div>
 
-        {/* Step 2: Target Accounts */}
+        {/* Step 2: Exact Target Destinations */}
         <div className="xl:col-span-5 rounded-[24px] bg-[#111115] border border-[#22222B] p-6 flex flex-col justify-between">
           <div className="space-y-3">
             <h3 className="text-sm font-bold text-white flex items-center gap-2">
               <span className="w-6 h-6 rounded-full bg-[#F5C518] text-[#09090B] text-xs font-extrabold inline-flex items-center justify-center">
                 2
               </span>
-              Select Workspace Destinations ({selectedAccountIds.length})
+              Select Exact Destinations ({selectedAccountIds.length})
             </h3>
+            <p className="text-[11px] text-zinc-400">
+              Showing confirmed workspace destinations for <strong className="text-white">{workspace.name}</strong>.
+            </p>
 
             {accounts.length === 0 ? (
               <div className="rounded-2xl border border-dashed border-[#2C2C38] p-5 text-center space-y-2">
@@ -464,6 +550,7 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
               <div className="space-y-2 max-h-[340px] overflow-y-auto pr-1">
                 {accounts.map((acc) => {
                   const selected = selectedAccountIds.includes(acc.id);
+                  const adapter = adapterRegistry.get(acc.platformId.toLowerCase() as PlatformId);
                   return (
                     <button
                       key={acc.id}
@@ -484,8 +571,13 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
                       <div className="flex items-center gap-2.5 min-w-0">
                         <PlatformBadge platformId={acc.platformId} size="sm" />
                         <div className="min-w-0">
-                          <p className="text-xs font-bold text-white truncate">{acc.displayName}</p>
-                          <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                          <p className="text-xs font-bold text-white truncate">
+                            {acc.displayName}
+                          </p>
+                          <p className="text-[10px] text-zinc-400 truncate">
+                            {workspace.name} · {adapter.name} · {acc.handle}
+                          </p>
+                          <div className="flex items-center gap-1.5 mt-1 flex-wrap">
                             <ConnectionStatePill state={acc.connectionState} />
                             <EligibilityPill
                               eligible={acc.eligibility.eligibleForAutoPublish}
@@ -516,19 +608,28 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
             className="mt-4 w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-xl bg-white hover:bg-zinc-200 text-[#09090B] text-xs font-extrabold"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            Generate Channel-Adapted Drafts
+            Generate Drafts
           </button>
         </div>
       </div>
 
-      {/* Step 3: Edit & Persist to PostgreSQL */}
-      {draftVariants.length > 0 && activeVariant && (
+      {/* Step 3: Review & Save Drafts */}
+      {draftVariants.length > 0 && activeVariant && activeAccount && activeAdapter && (
         <div className="rounded-[24px] bg-[#111115] border border-[#22222B] p-6 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#1E1E26]">
-            <h3 className="text-base font-extrabold text-white flex items-center gap-2">
-              <Layers className="w-4 h-4 text-[#4ADE80]" />
-              Review Adapted Drafts ({draftVariants.length})
-            </h3>
+            <div>
+              <h3 className="text-base font-extrabold text-white flex items-center gap-2">
+                <Layers className="w-4 h-4 text-[#4ADE80]" />
+                Review Generated Drafts ({draftVariants.length})
+              </h3>
+              <p className="text-xs text-zinc-400 mt-0.5">
+                Destination:{' '}
+                <strong className="text-white">
+                  {workspace.name} · {activeAdapter.name} · {activeAccount.displayName} (
+                  {activeAccount.handle})
+                </strong>
+              </p>
+            </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -545,7 +646,7 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#4ADE80] hover:bg-[#3BD070] text-[#09090B] text-xs font-extrabold"
               >
                 <ShieldCheck className="w-4 h-4" />
-                Save & Submit for ENCIF Approval
+                Save & Submit for Approval
               </button>
             </div>
           </div>
@@ -553,6 +654,7 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
           <div className="flex items-center gap-2 overflow-x-auto pb-1">
             {draftVariants.map((v) => {
               const acc = accounts.find((a) => a.id === v.accountId);
+              const adp = adapterRegistry.get(v.platformId);
               const isSelected = v.id === activeVariant.id;
               return (
                 <button
@@ -566,7 +668,9 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
                   }`}
                 >
                   <PlatformBadge platformId={v.platformId} size="xs" />
-                  {acc?.displayName}
+                  <span>
+                    {adp.name} · {acc?.displayName}
+                  </span>
                 </button>
               );
             })}
@@ -577,22 +681,29 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-[10px] font-bold uppercase text-zinc-400 mb-1">
-                    Headline / Title
+                    Format
                   </label>
-                  <input
-                    value={activeVariant.headline ?? ''}
+                  <select
+                    value={activeVariant.formatId}
                     onChange={(e) =>
                       updateVariant(activeVariant.id, (v) => ({
                         ...v,
-                        headline: e.target.value,
+                        formatId: e.target.value,
                       }))
                     }
-                    className="w-full rounded-xl bg-[#17171D] border border-[#282834] px-3 py-2 text-xs text-white"
-                  />
+                    className="w-full rounded-xl bg-[#17171D] border border-[#282834] px-3 py-2 text-xs font-semibold text-white"
+                  >
+                    {activeAdapter.defaultFormats.map((fmt) => (
+                      <option key={fmt.id} value={fmt.id}>
+                        {fmt.label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
                 <div>
                   <label className="block text-[10px] font-bold uppercase text-zinc-400 mb-1 flex items-center gap-1">
-                    <CalendarClock className="w-3.5 h-3.5 text-[#F5C518]" /> Schedule Time
+                    <CalendarClock className="w-3.5 h-3.5 text-[#F5C518]" /> Planned Time (
+                    {workspace.timezone})
                   </label>
                   <input
                     type="datetime-local"
@@ -610,7 +721,23 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
 
               <div>
                 <label className="block text-[10px] font-bold uppercase text-zinc-400 mb-1">
-                  Adapted Caption
+                  Title
+                </label>
+                <input
+                  value={activeVariant.headline ?? ''}
+                  onChange={(e) =>
+                    updateVariant(activeVariant.id, (v) => ({
+                      ...v,
+                      headline: e.target.value,
+                    }))
+                  }
+                  className="w-full rounded-xl bg-[#17171D] border border-[#282834] px-3 py-2 text-xs text-white"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold uppercase text-zinc-400 mb-1">
+                  Caption
                 </label>
                 <textarea
                   rows={6}
@@ -624,10 +751,11 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
 
               <div>
                 <label className="block text-[10px] font-bold uppercase text-zinc-400 mb-1">
-                  Hashtags
+                  Editable Hashtags (blank when context is minimal)
                 </label>
                 <input
                   value={activeVariant.hashtags.join(' ')}
+                  placeholder="Optional space-separated hashtags"
                   onChange={(e) =>
                     updateVariant(activeVariant.id, (v) => ({
                       ...v,
@@ -640,13 +768,24 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
             </div>
 
             <div className="lg:col-span-5 rounded-2xl bg-[#15151B] border border-[#252530] p-4 space-y-3">
+              <div className="rounded-xl bg-[#111116] border border-[#242430] p-3 text-xs space-y-1">
+                <p className="text-[10px] font-bold uppercase text-zinc-500">Confirmed Destination</p>
+                <p className="font-bold text-white">
+                  {workspace.name} · {activeAdapter.name}
+                </p>
+                <p className="text-zinc-300">
+                  {activeAccount.displayName}{' '}
+                  <span className="font-mono text-zinc-400">({activeAccount.handle})</span>
+                </p>
+              </div>
+
               <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-white">Production & Format Checks</span>
+                <span className="text-xs font-bold text-white">Validation Checks</span>
                 {activeVariant.productionFlags.some(
                   (f) => f.severity === 'blocker' && !f.resolved
                 ) ? (
                   <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#EE4216]">
-                    <AlertTriangle className="w-3.5 h-3.5" /> Flagged
+                    <AlertTriangle className="w-3.5 h-3.5" /> Needs Production
                   </span>
                 ) : (
                   <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#4ADE80]">
@@ -654,9 +793,10 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
                   </span>
                 )}
               </div>
+
               {activeVariant.productionFlags.length === 0 ? (
                 <p className="text-xs text-zinc-400">
-                  No production flags for this channel draft.
+                  All required media and format checks passed.
                 </p>
               ) : (
                 activeVariant.productionFlags.map((flag) => (
@@ -676,7 +816,7 @@ export const MultiChannelComposer: React.FC<MultiChannelComposerProps> = ({
                 onClick={() => handlePersistCampaign(true)}
                 className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-[#EE4216] hover:bg-[#FF5226] text-white text-xs font-extrabold"
               >
-                <Send className="w-3.5 h-3.5" /> Save Campaign to Database
+                <Send className="w-3.5 h-3.5" /> Save to Calendar & Queue
               </button>
             </div>
           </div>

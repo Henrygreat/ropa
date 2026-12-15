@@ -15,6 +15,12 @@ export interface ApiWorkspaceSummary {
   name: string;
   industry: string;
   website: string | null;
+  timezone: string;
+  brandTone: string | null;
+  brandAudience: string | null;
+  brandLocation: string | null;
+  approvedFacts: string[];
+  examplePosts: string[];
   tier: 'TIER_400' | 'TIER_550';
   monthlyPostAllowance: number;
   encifApprovalMandatory: boolean;
@@ -178,6 +184,7 @@ export interface ApiVariant {
   targetUrl: string | null;
   assetIds: string[];
   scheduledFor: string;
+  publishedAt: string | null;
   status: string;
   contentVersion: number;
   approvedVersion: number | null;

@@ -8,11 +8,15 @@ import {
   CalendarClock,
   Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   ClipboardCopy,
+  Clock,
   Download,
   Edit3,
   ExternalLink,
   Film,
+  Globe,
   Image as ImageIcon,
   Link2,
   MessageSquare,
@@ -21,6 +25,7 @@ import {
   ShieldCheck,
   Terminal,
   Upload,
+  X,
 } from 'lucide-react';
 import { adapterRegistry } from '../adapters/registry';
 import { ApiAsset, apiRequest, ApiVariant, WorkspaceSnapshot } from '../api/client';
@@ -37,6 +42,8 @@ interface CalendarAndQueueProps {
   onRefreshSnapshot: () => Promise<void>;
   onNotify: (msg: string) => void;
 }
+
+type CalendarViewMode = 'month' | 'week' | 'list' | 'jobs';
 
 function defaultFixForFlag(flag: ApiVariant['productionFlags'][number]): {
   fixLabel: string;
@@ -64,6 +71,92 @@ function defaultFixForFlag(flag: ApiVariant['productionFlags'][number]): {
   }
 }
 
+function getWrittenStatusLabel(status: string): string {
+  switch (status) {
+    case 'SCHEDULED':
+      return 'Scheduled';
+    case 'MANUAL_HANDOFF_READY':
+      return 'Awaiting Manual Posting';
+    case 'PUBLISHED_AUTO':
+    case 'PUBLISHED_MANUAL':
+      return 'Published';
+    case 'FAILED':
+      return 'Failed';
+    case 'NEEDS_PRODUCTION':
+      return 'Needs Production';
+    case 'PENDING_ENCIF_APPROVAL':
+      return 'Pending Approval';
+    case 'ENCIF_APPROVED':
+      return 'Approved';
+    case 'ARCHIVED':
+      return 'Archived';
+    default:
+      return 'Draft';
+  }
+}
+
+function isPublishedStatus(status: string): boolean {
+  return status === 'PUBLISHED_AUTO' || status === 'PUBLISHED_MANUAL';
+}
+
+function getEffectiveCalendarIso(v: ApiVariant): string {
+  if (isPublishedStatus(v.status) && v.publishedAt) {
+    return v.publishedAt;
+  }
+  return v.scheduledFor;
+}
+
+function getDateKeyInTz(iso: string, timeZone: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(d);
+  } catch {
+    return d.toISOString().slice(0, 10);
+  }
+}
+
+function formatTimeInTz(iso: string, timeZone: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  try {
+    return new Intl.DateTimeFormat('en-GB', {
+      timeZone,
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(d);
+  } catch {
+    return d.toISOString().slice(11, 16);
+  }
+}
+
+function formatDateTimeInTz(iso: string | null | undefined, timeZone: string): string {
+  if (!iso) return 'Not published yet';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return 'Invalid date';
+  try {
+    return new Intl.DateTimeFormat('en-GB', {
+      timeZone,
+      weekday: 'short',
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      timeZoneName: 'short',
+    }).format(d);
+  } catch {
+    return d.toLocaleString();
+  }
+}
+
 function toDatetimeLocalValue(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
@@ -73,23 +166,62 @@ function toDatetimeLocalValue(iso: string): string {
   )}:${pad(d.getMinutes())}`;
 }
 
+function buildMonthGrid(anchorDate: Date): Date[] {
+  const year = anchorDate.getFullYear();
+  const month = anchorDate.getMonth();
+  const firstOfMonth = new Date(year, month, 1);
+  // Monday-first grid (0=Mon..6=Sun)
+  const startDow = (firstOfMonth.getDay() + 6) % 7;
+  const gridStart = new Date(year, month, 1 - startDow);
+  const days: Date[] = [];
+  for (let i = 0; i < 42; i++) {
+    const d = new Date(gridStart);
+    d.setDate(gridStart.getDate() + i);
+    days.push(d);
+  }
+  return days;
+}
+
+function buildWeekDays(anchorDate: Date): Date[] {
+  const dow = (anchorDate.getDay() + 6) % 7;
+  const monday = new Date(anchorDate);
+  monday.setDate(anchorDate.getDate() - dow);
+  const days: Date[] = [];
+  for (let i = 0; i < 7; i++) {
+    const d = new Date(monday);
+    d.setDate(monday.getDate() + i);
+    days.push(d);
+  }
+  return days;
+}
+
+function localDateKey(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
   snapshot,
   onRefreshSnapshot,
   onNotify,
 }) => {
   const { workspace, accounts, assets, campaigns, variants, publishJobs, permissions } = snapshot;
+  const tz = workspace.timezone || 'Europe/London';
 
   const canManageDrafts = Boolean(permissions.capabilities['content:manage_drafts']);
   const canFinalApprove = Boolean(permissions.capabilities['content:final_approve']);
   const canPublish = Boolean(permissions.capabilities['content:publish_or_queue']);
   const canManualHandoff = Boolean(permissions.capabilities['content:manual_handoff']);
 
+  const [viewMode, setViewMode] = useState<CalendarViewMode>('month');
+  const [anchorDate, setAnchorDate] = useState<Date>(() => new Date());
   const [channelFilter, setChannelFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('active');
-  const [viewMode, setViewMode] = useState<'calendar' | 'jobs'>('calendar');
 
-  // Full In-Place Edit Draft Modal (edits caption, format, media, and schedule on the SAME draft!)
+  // Clicked calendar entry detail inspector
+  const [selectedVariantId, setSelectedVariantId] = useState<string | null>(null);
+
+  // Full In-Place Edit Draft Modal
   const [editingVariant, setEditingVariant] = useState<ApiVariant | null>(null);
   const [editFocusSection, setEditFocusSection] = useState<
     'media' | 'caption' | 'format' | 'schedule'
@@ -103,14 +235,15 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
   const [editBusy, setEditBusy] = useState(false);
   const [editUploading, setEditUploading] = useState(false);
 
-  // Manual Handoff modal
+  // Manual Handoff + Mark as Published Modal
   const [handoffVariant, setHandoffVariant] = useState<ApiVariant | null>(null);
   const [liveUrlDraft, setLiveUrlDraft] = useState('');
+  const [publishedAtDraft, setPublishedAtDraft] = useState('');
   const [reminderDraft, setReminderDraft] = useState('');
   const [reminderNoteDraft, setReminderNoteDraft] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // Comment / Request Changes state per variant
+  // Comment / Request Changes state
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
 
@@ -124,10 +257,72 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
       .filter((v) => (channelFilter === 'all' ? true : v.platformId === channelFilter))
       .filter((v) => {
         if (statusFilter === 'active') return v.status !== 'ARCHIVED';
+        if (statusFilter === 'PUBLISHED') return isPublishedStatus(v.status);
+        if (statusFilter === 'DRAFT_PENDING') {
+          return (
+            v.status === 'DRAFT' ||
+            v.status === 'PENDING_ENCIF_APPROVAL' ||
+            v.status === 'ENCIF_APPROVED'
+          );
+        }
         if (statusFilter === 'all') return true;
         return v.status === statusFilter;
-      });
+      })
+      .sort((a, b) =>
+        getEffectiveCalendarIso(a).localeCompare(getEffectiveCalendarIso(b))
+      );
   }, [variants, channelFilter, statusFilter]);
+
+  const variantsByDateKey = useMemo(() => {
+    const map = new Map<string, ApiVariant[]>();
+    for (const v of filteredVariants) {
+      const key = getDateKeyInTz(getEffectiveCalendarIso(v), tz);
+      const list = map.get(key) ?? [];
+      list.push(v);
+      map.set(key, list);
+    }
+    return map;
+  }, [filteredVariants, tz]);
+
+  const selectedVariant = useMemo(
+    () => variants.find((v) => v.id === selectedVariantId) ?? null,
+    [variants, selectedVariantId]
+  );
+
+  const todayKey = useMemo(() => getDateKeyInTz(new Date().toISOString(), tz), [tz]);
+  const monthDays = useMemo(() => buildMonthGrid(anchorDate), [anchorDate]);
+  const weekDays = useMemo(() => buildWeekDays(anchorDate), [anchorDate]);
+
+  const stepCalendar = (direction: -1 | 1) => {
+    setAnchorDate((prev) => {
+      const next = new Date(prev);
+      if (viewMode === 'week') {
+        next.setDate(prev.getDate() + direction * 7);
+      } else {
+        next.setMonth(prev.getMonth() + direction);
+      }
+      return next;
+    });
+  };
+
+  const periodHeading = useMemo(() => {
+    if (viewMode === 'week') {
+      const first = weekDays[0];
+      const last = weekDays[6];
+      return `${first.toLocaleDateString('en-GB', {
+        day: 'numeric',
+        month: 'short',
+      })} – ${last.toLocaleDateString('en-GB', {
+        day: 'numeric',
+        month: 'short',
+        year: 'numeric',
+      })}`;
+    }
+    return anchorDate.toLocaleDateString('en-GB', {
+      month: 'long',
+      year: 'numeric',
+    });
+  }, [anchorDate, viewMode, weekDays]);
 
   const openEditDraft = (
     v: ApiVariant,
@@ -141,6 +336,16 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
     setEditFormatId(v.formatId);
     setEditAssetIds(v.assetIds);
     setEditScheduledFor(toDatetimeLocalValue(v.scheduledFor));
+  };
+
+  const openManualHandoff = (v: ApiVariant) => {
+    setHandoffVariant(v);
+    setLiveUrlDraft(v.liveManualUrl || '');
+    setPublishedAtDraft(toDatetimeLocalValue(v.publishedAt || new Date().toISOString()));
+    setReminderDraft(toDatetimeLocalValue(v.manualReminderAt || v.scheduledFor));
+    setReminderNoteDraft(
+      v.manualNote || 'Post the approved caption and attached media, then record the live URL and actual time.'
+    );
   };
 
   const handleUploadAssetInModal = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -158,7 +363,7 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
       setEditAssetIds((prev) =>
         prev.includes(res.asset.id) ? prev : [...prev, res.asset.id]
       );
-      onNotify(`Uploaded "${file.name}" and attached it to this draft. Click Save Changes to revalidate.`);
+      onNotify(`Uploaded "${file.name}" and attached it to this draft. Save to revalidate.`);
       await onRefreshSnapshot();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Media upload failed.');
@@ -174,7 +379,7 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
       await apiRequest(`/api/workspaces/${workspace.id}/variants/${variantId}/approve`, {
         method: 'POST',
       });
-      onNotify('Final ENCIF approval recorded for current content version.');
+      onNotify('Final approval recorded for current content version.');
       await onRefreshSnapshot();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Approval denied.');
@@ -190,10 +395,11 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
         `/api/workspaces/${workspace.id}/variants/${variant.id}/archive`,
         { method: 'POST' }
       );
+      if (selectedVariantId === variant.id) setSelectedVariantId(null);
       onNotify(
         res.cancelledJobsCount > 0
-          ? `Archived draft and removed it from the queue (${res.cancelledJobsCount} queued job(s) cancelled).`
-          : 'Archived draft and removed it from the active queue.'
+          ? `Archived draft and cancelled ${res.cancelledJobsCount} queued job(s).`
+          : 'Archived draft and removed it from the active calendar and queue.'
       );
       await onRefreshSnapshot();
     } catch (err) {
@@ -209,7 +415,7 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
       await apiRequest(`/api/workspaces/${workspace.id}/variants/${variantId}/queue`, {
         method: 'POST',
       });
-      onNotify('Durable publishing job queued in PostgreSQL.');
+      onNotify('Scheduled in the publishing queue. Status will become Published only after platform confirmation.');
       await onRefreshSnapshot();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to queue publishing job.');
@@ -245,16 +451,16 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
       setEditingVariant(null);
       if (res.approvalRevoked) {
         onNotify(
-          `Draft updated to v${res.variant.contentVersion} — previous approval revoked and ${res.cancelledJobsCount} queued job(s) cancelled. Fresh approval required.`
+          `Saved v${res.variant.contentVersion}. Approval was revoked and ${res.cancelledJobsCount} queued job(s) were cancelled — fresh approval required.`
         );
       } else if (res.validation && !res.validation.isValid) {
         onNotify(
-          `Draft saved and revalidated: ${res.validation.blockers.length} blocker(s) remain (${res.validation.blockers
+          `Saved and revalidated: ${res.validation.blockers
             .map((b) => b.fixLabel)
-            .join(', ')}).`
+            .join(', ')} still needed.`
         );
       } else {
-        onNotify('Draft updated and revalidated — all production blockers cleared.');
+        onNotify('Saved and revalidated. All blockers cleared.');
       }
       await onRefreshSnapshot();
     } catch (err) {
@@ -283,7 +489,7 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
     }
   };
 
-  const handleSaveManualHandoff = async (markLive: boolean) => {
+  const handleSaveManualHandoff = async (markAsPublished: boolean) => {
     if (!handoffVariant) return;
     try {
       await apiRequest(
@@ -293,19 +499,24 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
           body: JSON.stringify({
             reminderAt: reminderDraft ? new Date(reminderDraft).toISOString() : undefined,
             reminderNote: reminderNoteDraft,
-            livePostUrl: markLive ? liveUrlDraft.trim() : '',
+            livePostUrl: markAsPublished ? liveUrlDraft.trim() : '',
+            publishedAt:
+              markAsPublished && publishedAtDraft
+                ? new Date(publishedAtDraft).toISOString()
+                : undefined,
+            markAsPublished,
           }),
         }
       );
       setHandoffVariant(null);
       onNotify(
-        markLive
-          ? 'Live manual URL recorded in PostgreSQL — marked Published (Manual).'
-          : 'Manual handoff reminder saved.'
+        markAsPublished
+          ? 'Marked as Published with actual publication time and live URL.'
+          : 'Saved manual posting reminder. Status remains Awaiting Manual Posting.'
       );
       await onRefreshSnapshot();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to save manual handoff.');
+      onNotify(err instanceof Error ? err.message : 'Failed to update manual handoff.');
     }
   };
 
@@ -332,380 +543,559 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
     }
   }, [editingVariant]);
 
+  const renderCalendarChip = (v: ApiVariant, compact = false) => {
+    const acc = accounts.find((a) => a.id === v.accountId);
+    const camp = campaigns.find((c) => c.id === v.campaignId);
+    const effectiveIso = getEffectiveCalendarIso(v);
+    const timeLabel = formatTimeInTz(effectiveIso, tz);
+    const writtenStatus = getWrittenStatusLabel(v.status);
+    const published = isPublishedStatus(v.status);
+
+    const statusTint =
+      v.status === 'NEEDS_PRODUCTION'
+        ? 'border-[#EE4216]/55 bg-[#EE4216]/12'
+        : published
+        ? 'border-[#4ADE80]/40 bg-[#4ADE80]/10'
+        : v.status === 'SCHEDULED'
+        ? 'border-sky-500/40 bg-sky-500/10'
+        : v.status === 'MANUAL_HANDOFF_READY'
+        ? 'border-amber-500/40 bg-amber-500/10'
+        : v.status === 'FAILED'
+        ? 'border-rose-500/45 bg-rose-500/12'
+        : 'border-[#2B2B38] bg-[#181820]';
+
+    return (
+      <button
+        key={v.id}
+        type="button"
+        onClick={() => setSelectedVariantId(v.id)}
+        className={`w-full text-left rounded-xl border p-2 transition-all hover:brightness-110 space-y-1 ${statusTint}`}
+      >
+        <div className="flex items-center justify-between gap-1.5">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <PlatformBadge platformId={v.platformId} size="xs" />
+            <span className="text-[11px] font-bold text-white truncate">
+              {v.headline || camp?.title || 'Untitled'}
+            </span>
+          </div>
+          <span className="text-[10px] font-mono text-zinc-300 shrink-0">{timeLabel}</span>
+        </div>
+        <div className="flex items-center justify-between gap-1 text-[10px]">
+          <span className="text-zinc-300 truncate">{acc?.displayName || v.platformId}</span>
+          <span
+            className={`font-extrabold shrink-0 ${
+              published
+                ? 'text-[#4ADE80]'
+                : v.status === 'SCHEDULED'
+                ? 'text-sky-300'
+                : v.status === 'MANUAL_HANDOFF_READY'
+                ? 'text-amber-300'
+                : v.status === 'NEEDS_PRODUCTION'
+                ? 'text-[#FF8968]'
+                : v.status === 'FAILED'
+                ? 'text-rose-300'
+                : 'text-zinc-400'
+            }`}
+          >
+            {writtenStatus}
+          </span>
+        </div>
+        {!compact && v.status === 'NEEDS_PRODUCTION' && (
+          <p className="text-[10px] text-[#FF8968] truncate">
+            Fix:{' '}
+            {(v.productionFlags || [])
+              .filter((f) => f.severity === 'blocker' && !f.resolved)
+              .map((f) => defaultFixForFlag(f).fixLabel)
+              .join(', ') || 'Needs production'}
+          </p>
+        )}
+      </button>
+    );
+  };
+
+  const renderVariantFullCard = (v: ApiVariant) => {
+    const acc = accounts.find((a) => a.id === v.accountId);
+    const camp = campaigns.find((c) => c.id === v.campaignId);
+    const adapter = adapterRegistry.get(v.platformId.toLowerCase() as PlatformId);
+    const isCurrentApproved = v.encifApproved && v.approvedVersion === v.contentVersion;
+    const published = isPublishedStatus(v.status);
+    const isArchived = v.status === 'ARCHIVED';
+    const unresolvedFlags = (v.productionFlags || []).filter((f) => !f.resolved);
+    const blockers = unresolvedFlags.filter((f) => f.severity === 'blocker');
+    const attachedAssets = assets.filter((a) => v.assetIds.includes(a.id));
+    const liveUrl = v.externalPostUrl || v.liveManualUrl;
+
+    return (
+      <div
+        key={v.id}
+        className={`rounded-[22px] bg-[#111115] border p-5 space-y-4 ${
+          v.status === 'NEEDS_PRODUCTION'
+            ? 'border-[#EE4216]/50'
+            : isArchived
+            ? 'border-[#1E1E26] opacity-75'
+            : 'border-[#22222B]'
+        }`}
+      >
+        <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
+          <div className="flex items-start gap-3.5 min-w-0 flex-1">
+            <PlatformBadge platformId={v.platformId} size="md" />
+            <div className="min-w-0 flex-1 space-y-1.5">
+              {/* Exact Destination Line */}
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-extrabold text-white">
+                  {workspace.name} · {adapter.name} · {acc?.displayName || v.platformId}
+                </span>
+                {acc?.handle && (
+                  <span className="text-xs font-mono text-zinc-400">({acc.handle})</span>
+                )}
+                {acc && <ConnectionStatePill state={acc.connectionState} />}
+                <VariantStatusPill status={v.status} />
+                <span className="px-2 py-0.5 rounded bg-[#1A1A22] border border-[#2B2B38] text-[10px] font-mono text-zinc-300">
+                  v{v.contentVersion}
+                  {isCurrentApproved ? ` · Approved v${v.approvedVersion}` : ''}
+                </span>
+              </div>
+
+              <p className="text-xs font-bold text-zinc-100">{v.headline || camp?.title}</p>
+              <p className="text-xs text-zinc-300 whitespace-pre-line leading-relaxed">
+                {v.caption}
+              </p>
+              {v.hashtags.length > 0 && (
+                <p className="text-xs font-mono text-sky-400">{v.hashtags.join(' ')}</p>
+              )}
+
+              {/* Planned vs Actual Time in Workspace TZ */}
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-zinc-400 pt-1">
+                <span className="inline-flex items-center gap-1">
+                  <Clock className="w-3 h-3 text-sky-400" />
+                  <strong className="text-zinc-300">Planned:</strong>{' '}
+                  {formatDateTimeInTz(v.scheduledFor, tz)}
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <CheckCircle2
+                    className={`w-3 h-3 ${v.publishedAt ? 'text-[#4ADE80]' : 'text-zinc-600'}`}
+                  />
+                  <strong className="text-zinc-300">Actual Published:</strong>{' '}
+                  {v.publishedAt ? formatDateTimeInTz(v.publishedAt, tz) : 'Not published yet'}
+                </span>
+                <span>Format: {v.formatId}</span>
+                <span>Media: {attachedAssets.length} file(s)</span>
+              </div>
+
+              {/* Exact Needs Production Validation Errors & Direct Fix Links */}
+              {unresolvedFlags.length > 0 && !isArchived && (
+                <div className="mt-2 rounded-2xl bg-[#EE4216]/10 border border-[#EE4216]/35 p-3.5 space-y-2">
+                  <div className="flex items-center gap-2 text-xs font-extrabold text-[#FF7652]">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>
+                      {blockers.length > 0
+                        ? `${blockers.length} Validation Error${
+                            blockers.length === 1 ? '' : 's'
+                          } Blocking Approval`
+                        : 'Production Warnings'}
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {unresolvedFlags.map((flag, idx) => {
+                      const { fixLabel, fixTarget } = defaultFixForFlag(flag);
+                      return (
+                        <div
+                          key={flag.id || `${flag.code}-${idx}`}
+                          className="rounded-xl bg-[#14141A] border border-[#2C2C38] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-bold text-white">{flag.label}</p>
+                            <p className="text-[11px] text-zinc-300 mt-0.5">{flag.detail}</p>
+                          </div>
+                          {canManageDrafts && !published && (
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => openEditDraft(v, fixTarget)}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EE4216] hover:bg-[#FF5226] text-white text-[11px] font-extrabold"
+                              >
+                                {fixLabel}
+                                <ArrowRight className="w-3.5 h-3.5" />
+                              </button>
+                              {flag.code === 'needs_video_asset' && (
+                                <button
+                                  type="button"
+                                  onClick={() => openEditDraft(v, 'format')}
+                                  className="px-2.5 py-1.5 rounded-lg bg-[#1F1F2A] hover:bg-[#2A2A38] text-zinc-200 text-[11px] font-bold"
+                                >
+                                  Change format
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {liveUrl && (
+                <a
+                  href={liveUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#4ADE80]/15 border border-[#4ADE80]/35 text-[#4ADE80] text-xs font-extrabold hover:bg-[#4ADE80]/25"
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  View Live Post
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              )}
+            </div>
+          </div>
+
+          {/* Action Buttons */}
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {canManageDrafts && !published && !isArchived && (
+              <button
+                type="button"
+                onClick={() =>
+                  openEditDraft(
+                    v,
+                    blockers.length > 0 ? defaultFixForFlag(blockers[0]).fixTarget : 'caption'
+                  )
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#1A1A22] hover:bg-[#252532] border border-[#2D2D3B] text-xs font-bold text-zinc-200"
+              >
+                <Edit3 className="w-3.5 h-3.5" /> Edit Draft
+              </button>
+            )}
+
+            {canFinalApprove && !isCurrentApproved && !isArchived && blockers.length === 0 && (
+              <button
+                type="button"
+                disabled={busyActionId === v.id}
+                onClick={() => handleApprove(v.id)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#4ADE80]/15 hover:bg-[#4ADE80]/25 border border-[#4ADE80]/40 text-[#4ADE80] text-xs font-bold"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Approve for {acc?.displayName || adapter.name}
+              </button>
+            )}
+
+            {canPublish &&
+              isCurrentApproved &&
+              !isArchived &&
+              acc?.eligibility.eligibleForAutoPublish &&
+              v.status !== 'PUBLISHED_AUTO' && (
+                <button
+                  type="button"
+                  disabled={busyActionId === v.id}
+                  onClick={() => handleQueueJob(v.id)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#EE4216] hover:bg-[#FF5226] text-white text-xs font-extrabold"
+                >
+                  <Play className="w-3.5 h-3.5" /> Schedule Auto-Publish →{' '}
+                  {acc?.displayName || adapter.name}
+                </button>
+              )}
+
+            {canManualHandoff && !isArchived && (
+              <button
+                type="button"
+                onClick={() => openManualHandoff(v)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#F5C518]/15 hover:bg-[#F5C518]/25 border border-[#F5C518]/35 text-[#F5C518] text-xs font-bold"
+              >
+                <Download className="w-3.5 h-3.5" /> Manual Handoff
+              </button>
+            )}
+
+            {canManageDrafts && !published && !isArchived && (
+              <button
+                type="button"
+                disabled={busyActionId === v.id}
+                onClick={() => handleArchive(v)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#1A1A22] hover:bg-rose-500/20 border border-[#2B2B38] hover:border-rose-500/40 text-zinc-400 hover:text-rose-200 text-xs font-bold"
+              >
+                <Archive className="w-3.5 h-3.5" /> Archive
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Comments & Request Changes */}
+        <div className="pt-3 border-t border-[#1E1E27] space-y-2">
+          {v.comments.length > 0 && (
+            <div className="space-y-1.5">
+              {v.comments.map((c) => (
+                <div
+                  key={c.id}
+                  className={`rounded-xl px-3 py-2 text-xs border ${
+                    c.kind === 'APPROVAL_AUDIT'
+                      ? 'bg-sky-500/10 border-sky-500/25 text-sky-200'
+                      : c.kind === 'CHANGE_REQUEST'
+                      ? 'bg-[#F5C518]/10 border-[#F5C518]/30 text-[#FDE047]'
+                      : 'bg-[#16161D] border-[#252530] text-zinc-200'
+                  }`}
+                >
+                  <span className="font-bold text-white">{c.author.name}</span>{' '}
+                  <span className="text-[10px] opacity-70">
+                    ({c.kind.replace(/_/g, ' ')} · {formatDateTimeInTz(c.createdAt, tz)})
+                  </span>
+                  <p className="mt-0.5">{c.body}</p>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {!isArchived && (
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                placeholder="Add review comment or request changes…"
+                value={commentDrafts[v.id] || ''}
+                onChange={(e) =>
+                  setCommentDrafts((prev) => ({ ...prev, [v.id]: e.target.value }))
+                }
+                className="flex-1 min-w-[200px] rounded-xl bg-[#16161D] border border-[#282834] px-3 py-2 text-xs text-white"
+              />
+              <button
+                type="button"
+                disabled={busyActionId === v.id}
+                onClick={() => handlePostComment(v.id, false)}
+                className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-[#1D1D26] hover:bg-[#272736] text-xs font-bold text-zinc-200"
+              >
+                <MessageSquare className="w-3.5 h-3.5" /> Comment
+              </button>
+              <button
+                type="button"
+                disabled={busyActionId === v.id}
+                onClick={() => handlePostComment(v.id, true)}
+                className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-[#F5C518]/15 hover:bg-[#F5C518]/25 border border-[#F5C518]/35 text-[#F5C518] text-xs font-bold"
+              >
+                <Send className="w-3.5 h-3.5" /> Request Changes
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-5">
-      {/* Header & Filters */}
+      {/* Calendar Header, View Switcher, Date Nav & Filters */}
       <div className="rounded-[22px] bg-[#111115] border border-[#22222B] p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h2 className="text-xl font-extrabold text-white flex items-center gap-2">
-              <CalendarIcon className="w-5 h-5 text-[#EE4216]" />
-              Unified Calendar, Review & Durable Queue — {workspace.name}
-            </h2>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="text-xl font-extrabold text-white flex items-center gap-2">
+                <CalendarIcon className="w-5 h-5 text-[#EE4216]" />
+                Publishing Calendar — {workspace.name}
+              </h2>
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#191922] border border-[#2B2B38] text-[11px] font-semibold text-zinc-300">
+                <Globe className="w-3 h-3 text-[#F5C518]" /> {tz}
+              </span>
+            </div>
             <p className="text-xs text-zinc-400 mt-0.5">
-              Edit caption, format, media, and schedule directly on existing drafts without duplicates. Saving revalidates automatically; editing approved content revokes approval and cancels queued jobs.
+              Scheduled posts appear at their planned time; Published posts appear at their actual publication time. Click any entry to inspect caption, media, times, or live post URL.
             </p>
           </div>
 
           <div className="inline-flex rounded-xl bg-[#17171E] border border-[#262632] p-1">
-            <button
-              type="button"
-              onClick={() => setViewMode('calendar')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold ${
-                viewMode === 'calendar' ? 'bg-[#EE4216] text-white' : 'text-zinc-400 hover:text-white'
-              }`}
-            >
-              Drafts & Calendar ({filteredVariants.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('jobs')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold ${
-                viewMode === 'jobs' ? 'bg-[#EE4216] text-white' : 'text-zinc-400 hover:text-white'
-              }`}
-            >
-              Durable Publish Jobs ({publishJobs.length})
-            </button>
+            {(
+              [
+                { id: 'month', label: 'Month' },
+                { id: 'week', label: 'Week' },
+                { id: 'list', label: `List (${filteredVariants.length})` },
+                { id: 'jobs', label: `Queue Jobs (${publishJobs.length})` },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setViewMode(tab.id)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                  viewMode === tab.id
+                    ? 'bg-[#EE4216] text-white'
+                    : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-[#1E1E26]">
-          <select
-            value={channelFilter}
-            onChange={(e) => setChannelFilter(e.target.value)}
-            className="rounded-xl bg-[#17171D] border border-[#282834] px-3 py-2 text-xs font-semibold text-white"
-          >
-            <option value="all">All 11 Channels</option>
-            {adapterRegistry.listAll().map((a) => (
-              <option key={a.id} value={a.id.toUpperCase()}>
-                {a.name}
-              </option>
-            ))}
-          </select>
+        {/* Date Navigation + Platform & Publishing Status Filters */}
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-[#1E1E26]">
+          {(viewMode === 'month' || viewMode === 'week') && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setAnchorDate(new Date())}
+                className="px-3 py-1.5 rounded-xl bg-[#1A1A22] hover:bg-[#242430] border border-[#2D2D3B] text-xs font-bold text-white"
+              >
+                Today
+              </button>
+              <button
+                type="button"
+                onClick={() => stepCalendar(-1)}
+                className="p-1.5 rounded-xl bg-[#1A1A22] hover:bg-[#242430] border border-[#2D2D3B] text-zinc-300"
+                aria-label="Previous period"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => stepCalendar(1)}
+                className="p-1.5 rounded-xl bg-[#1A1A22] hover:bg-[#242430] border border-[#2D2D3B] text-zinc-300"
+                aria-label="Next period"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+              <span className="text-sm font-extrabold text-white ml-1">{periodHeading}</span>
+            </div>
+          )}
 
-          <select
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
-            className="rounded-xl bg-[#17171D] border border-[#282834] px-3 py-2 text-xs font-semibold text-white"
-          >
-            <option value="active">Active Queue & Calendar (Excludes Archived)</option>
-            <option value="NEEDS_PRODUCTION">Needs Production</option>
-            <option value="DRAFT">Draft</option>
-            <option value="PENDING_ENCIF_APPROVAL">Pending ENCIF Approval</option>
-            <option value="ENCIF_APPROVED">ENCIF Approved</option>
-            <option value="SCHEDULED">Scheduled (Durable Job)</option>
-            <option value="MANUAL_HANDOFF_READY">Manual Handoff Ready</option>
-            <option value="PUBLISHED_AUTO">Published (Auto)</option>
-            <option value="PUBLISHED_MANUAL">Published (Manual)</option>
-            <option value="FAILED">Failed</option>
-            <option value="ARCHIVED">Archived ({archivedCount})</option>
-            <option value="all">All Statuses (Including Archived)</option>
-          </select>
+          <div className="flex flex-wrap items-center gap-2 ml-auto">
+            <select
+              aria-label="Filter by platform"
+              value={channelFilter}
+              onChange={(e) => setChannelFilter(e.target.value)}
+              className="rounded-xl bg-[#17171D] border border-[#282834] px-3 py-1.5 text-xs font-semibold text-white"
+            >
+              <option value="all">All 11 Platforms</option>
+              {adapterRegistry.listAll().map((a) => (
+                <option key={a.id} value={a.id.toUpperCase()}>
+                  {a.name}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Filter by publishing status"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="rounded-xl bg-[#17171D] border border-[#282834] px-3 py-1.5 text-xs font-semibold text-white"
+            >
+              <option value="active">All Active Statuses</option>
+              <option value="SCHEDULED">Scheduled</option>
+              <option value="MANUAL_HANDOFF_READY">Awaiting Manual Posting</option>
+              <option value="PUBLISHED">Published</option>
+              <option value="FAILED">Failed</option>
+              <option value="NEEDS_PRODUCTION">Needs Production</option>
+              <option value="DRAFT_PENDING">Draft / Pending / Approved</option>
+              <option value="ARCHIVED">Archived ({archivedCount})</option>
+              <option value="all">All (Including Archived)</option>
+            </select>
+          </div>
         </div>
       </div>
 
-      {viewMode === 'calendar' ? (
-        <div className="space-y-3">
-          {filteredVariants.length === 0 ? (
-            <div className="rounded-[22px] bg-[#111115] border border-[#22222B] p-10 text-center text-xs text-zinc-400">
-              No drafts match this filter. Create a campaign in the Composer or switch the status filter.
-            </div>
-          ) : (
-            filteredVariants.map((v) => {
-              const acc = accounts.find((a) => a.id === v.accountId);
-              const camp = campaigns.find((c) => c.id === v.campaignId);
-              const isCurrentApproved =
-                v.encifApproved && v.approvedVersion === v.contentVersion;
-              const isPublished =
-                v.status === 'PUBLISHED_AUTO' || v.status === 'PUBLISHED_MANUAL';
-              const isArchived = v.status === 'ARCHIVED';
-              const unresolvedFlags = (v.productionFlags || []).filter((f) => !f.resolved);
-              const blockers = unresolvedFlags.filter((f) => f.severity === 'blocker');
-              const attachedAssets = assets.filter((a) => v.assetIds.includes(a.id));
-
+      {/* Main View: MONTH CALENDAR */}
+      {viewMode === 'month' && (
+        <div className="rounded-[22px] bg-[#111115] border border-[#22222B] overflow-hidden">
+          <div className="grid grid-cols-7 border-b border-[#22222B] bg-[#15151C]">
+            {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => (
+              <div
+                key={d}
+                className="px-3 py-2.5 text-[11px] font-extrabold uppercase tracking-wider text-zinc-400 text-center"
+              >
+                {d}
+              </div>
+            ))}
+          </div>
+          <div className="grid grid-cols-7 divide-x divide-y divide-[#1D1D25]">
+            {monthDays.map((day) => {
+              const key = localDateKey(day);
+              const inCurrentMonth = day.getMonth() === anchorDate.getMonth();
+              const isToday = key === todayKey;
+              const dayItems = variantsByDateKey.get(key) ?? [];
               return (
                 <div
-                  key={v.id}
-                  className={`rounded-[22px] bg-[#111115] border p-5 space-y-4 ${
-                    v.status === 'NEEDS_PRODUCTION'
-                      ? 'border-[#EE4216]/50'
-                      : isArchived
-                      ? 'border-[#1E1E26] opacity-75'
-                      : 'border-[#22222B]'
+                  key={key}
+                  className={`min-h-[126px] p-2 space-y-1.5 ${
+                    inCurrentMonth ? 'bg-[#111115]' : 'bg-[#0C0C10] opacity-60'
                   }`}
                 >
-                  <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
-                    <div className="flex items-start gap-3.5 min-w-0 flex-1">
-                      <PlatformBadge platformId={v.platformId} size="md" />
-                      <div className="min-w-0 flex-1 space-y-1.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-sm font-extrabold text-white">
-                            {acc?.displayName || v.platformId}
-                          </span>
-                          {acc && <ConnectionStatePill state={acc.connectionState} />}
-                          {acc && (
-                            <EligibilityPill
-                              eligible={acc.eligibility.eligibleForAutoPublish}
-                              label={acc.eligibility.statusLabel}
-                            />
-                          )}
-                          <VariantStatusPill status={v.status} />
-                          <span className="px-2 py-0.5 rounded bg-[#1A1A22] border border-[#2B2B38] text-[10px] font-mono text-zinc-300">
-                            v{v.contentVersion}
-                            {isCurrentApproved
-                              ? ` · Approved v${v.approvedVersion}`
-                              : isArchived
-                              ? ' · Archived'
-                              : ' · Unapproved'}
-                          </span>
-                        </div>
-
-                        <p className="text-xs font-bold text-zinc-200">
-                          {v.headline || camp?.title}
-                        </p>
-                        <p className="text-xs text-zinc-300 whitespace-pre-line leading-relaxed">
-                          {v.caption}
-                        </p>
-
-                        <div className="flex flex-wrap items-center gap-3 text-[11px] text-zinc-500 pt-1">
-                          <span className="font-mono text-zinc-300">
-                            Scheduled: {new Date(v.scheduledFor).toLocaleString()}
-                          </span>
-                          <span>·</span>
-                          <span>Format: {v.formatId}</span>
-                          <span>·</span>
-                          <span>
-                            {attachedAssets.length} asset(s)
-                            {attachedAssets.length > 0 &&
-                              ` (${attachedAssets.map((a) => a.fileName).join(', ')})`}
-                          </span>
-                          {isCurrentApproved && v.encifApprovedBy && (
-                            <span className="text-[#4ADE80] font-semibold inline-flex items-center gap-1">
-                              <ShieldCheck className="w-3.5 h-3.5" />
-                              Approved by {v.encifApprovedBy}
-                            </span>
-                          )}
-                        </div>
-
-                        {/* Exact Validation Errors & Direct Fix Links for Needs Production */}
-                        {unresolvedFlags.length > 0 && !isArchived && (
-                          <div className="mt-2 rounded-2xl bg-[#EE4216]/10 border border-[#EE4216]/35 p-3.5 space-y-2">
-                            <div className="flex items-center gap-2 text-xs font-extrabold text-[#FF7652]">
-                              <AlertTriangle className="w-4 h-4 shrink-0" />
-                              <span>
-                                {blockers.length > 0
-                                  ? `${blockers.length} Validation Blocker${
-                                      blockers.length === 1 ? '' : 's'
-                                    } — Fix Before Approval`
-                                  : 'Production Warnings'}
-                              </span>
-                            </div>
-                            <div className="space-y-2">
-                              {unresolvedFlags.map((flag, idx) => {
-                                const { fixLabel, fixTarget } = defaultFixForFlag(flag);
-                                return (
-                                  <div
-                                    key={flag.id || `${flag.code}-${idx}`}
-                                    className="rounded-xl bg-[#14141A] border border-[#2C2C38] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
-                                  >
-                                    <div className="min-w-0 flex-1">
-                                      <p className="text-xs font-bold text-white">
-                                        {flag.label}
-                                        {flag.severity === 'blocker' && (
-                                          <span className="ml-2 px-1.5 py-0.5 rounded bg-[#EE4216]/20 text-[#FF8968] text-[10px] font-extrabold uppercase">
-                                            Blocker
-                                          </span>
-                                        )}
-                                      </p>
-                                      <p className="text-[11px] text-zinc-300 mt-0.5">
-                                        {flag.detail}
-                                      </p>
-                                    </div>
-                                    {canManageDrafts && !isPublished && (
-                                      <button
-                                        type="button"
-                                        onClick={() => openEditDraft(v, fixTarget)}
-                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EE4216] hover:bg-[#FF5226] text-white text-[11px] font-extrabold shrink-0 transition-colors"
-                                      >
-                                        {fixLabel}
-                                        <ArrowRight className="w-3.5 h-3.5" />
-                                      </button>
-                                    )}
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        )}
-
-                        {v.changeRequestedNote && (
-                          <div className="rounded-xl bg-[#F5C518]/12 border border-[#F5C518]/35 px-3 py-2 text-xs text-[#FDE047] flex items-start gap-2">
-                            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                            <span>
-                              <strong>Changes requested:</strong> {v.changeRequestedNote}
-                            </span>
-                          </div>
-                        )}
-
-                        {(v.externalPostUrl || v.liveManualUrl) && (
-                          <a
-                            href={v.externalPostUrl || v.liveManualUrl || '#'}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1 text-xs font-semibold text-[#4ADE80] hover:underline"
-                          >
-                            <Link2 className="w-3.5 h-3.5" />
-                            {v.externalPostUrl || v.liveManualUrl}
-                            <ExternalLink className="w-3 h-3" />
-                          </a>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Role-Aware Action Buttons */}
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      {canManageDrafts && !isPublished && !isArchived && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            openEditDraft(
-                              v,
-                              blockers.length > 0
-                                ? defaultFixForFlag(blockers[0]).fixTarget
-                                : 'caption'
-                            )
-                          }
-                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#1A1A22] hover:bg-[#252532] border border-[#2D2D3B] text-xs font-bold text-zinc-200"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" /> Edit Draft
-                        </button>
-                      )}
-
-                      {canFinalApprove &&
-                        !isCurrentApproved &&
-                        !isArchived &&
-                        blockers.length === 0 && (
-                          <button
-                            type="button"
-                            disabled={busyActionId === v.id}
-                            onClick={() => handleApprove(v.id)}
-                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#4ADE80]/15 hover:bg-[#4ADE80]/25 border border-[#4ADE80]/40 text-[#4ADE80] text-xs font-bold"
-                          >
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            Final Approve v{v.contentVersion}
-                          </button>
-                        )}
-
-                      {canPublish &&
-                        isCurrentApproved &&
-                        !isArchived &&
-                        acc?.eligibility.eligibleForAutoPublish &&
-                        v.status !== 'PUBLISHED_AUTO' && (
-                          <button
-                            type="button"
-                            disabled={busyActionId === v.id}
-                            onClick={() => handleQueueJob(v.id)}
-                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#EE4216] hover:bg-[#FF5226] text-white text-xs font-extrabold"
-                          >
-                            <Play className="w-3.5 h-3.5" /> Queue Auto-Publish
-                          </button>
-                        )}
-
-                      {canManualHandoff && !isArchived && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setHandoffVariant(v);
-                            setLiveUrlDraft(v.liveManualUrl || '');
-                            setReminderDraft(
-                              toDatetimeLocalValue(v.manualReminderAt || v.scheduledFor)
-                            );
-                            setReminderNoteDraft(
-                              v.manualNote || 'Copy approved caption, attach media, paste live URL.'
-                            );
-                          }}
-                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#F5C518]/15 hover:bg-[#F5C518]/25 border border-[#F5C518]/35 text-[#F5C518] text-xs font-bold"
-                        >
-                          <Download className="w-3.5 h-3.5" /> Manual Handoff
-                        </button>
-                      )}
-
-                      {canManageDrafts && !isPublished && !isArchived && (
-                        <button
-                          type="button"
-                          disabled={busyActionId === v.id}
-                          onClick={() => handleArchive(v)}
-                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#1A1A22] hover:bg-rose-500/20 border border-[#2B2B38] hover:border-rose-500/40 text-zinc-400 hover:text-rose-200 text-xs font-bold transition-colors"
-                          title="Archive unpublished draft and remove from queue"
-                        >
-                          <Archive className="w-3.5 h-3.5" /> Archive
-                        </button>
-                      )}
-                    </div>
+                  <div className="flex items-center justify-between">
+                    <span
+                      className={`text-xs font-bold px-1.5 py-0.5 rounded-md tabular-nums ${
+                        isToday
+                          ? 'bg-[#EE4216] text-white'
+                          : 'text-zinc-400'
+                      }`}
+                    >
+                      {day.getDate()}
+                    </span>
+                    {dayItems.length > 0 && (
+                      <span className="text-[10px] font-bold text-zinc-500">
+                        {dayItems.length}
+                      </span>
+                    )}
                   </div>
-
-                  {/* Review Comments & Client Reviewer Change Request Bar */}
-                  <div className="pt-3 border-t border-[#1E1E27] space-y-2.5">
-                    {v.comments.length > 0 && (
-                      <div className="space-y-1.5">
-                        {v.comments.map((c) => (
-                          <div
-                            key={c.id}
-                            className={`rounded-xl px-3 py-2 text-xs border ${
-                              c.kind === 'APPROVAL_AUDIT'
-                                ? 'bg-sky-500/10 border-sky-500/25 text-sky-200'
-                                : c.kind === 'CHANGE_REQUEST'
-                                ? 'bg-[#F5C518]/10 border-[#F5C518]/30 text-[#FDE047]'
-                                : 'bg-[#16161D] border-[#252530] text-zinc-200'
-                            }`}
-                          >
-                            <span className="font-bold text-white">{c.author.name}</span>{' '}
-                            <span className="text-[10px] opacity-70">
-                              ({c.kind.replace(/_/g, ' ')} ·{' '}
-                              {new Date(c.createdAt).toLocaleString()})
-                            </span>
-                            <p className="mt-0.5">{c.body}</p>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                    {!isArchived && (
-                      <div className="flex flex-wrap items-center gap-2">
-                        <input
-                          placeholder="Add review comment or change request note…"
-                          value={commentDrafts[v.id] || ''}
-                          onChange={(e) =>
-                            setCommentDrafts((prev) => ({ ...prev, [v.id]: e.target.value }))
-                          }
-                          className="flex-1 min-w-[200px] rounded-xl bg-[#16161D] border border-[#282834] px-3 py-2 text-xs text-white"
-                        />
-                        <button
-                          type="button"
-                          disabled={busyActionId === v.id}
-                          onClick={() => handlePostComment(v.id, false)}
-                          className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-[#1D1D26] hover:bg-[#272736] text-xs font-bold text-zinc-200"
-                        >
-                          <MessageSquare className="w-3.5 h-3.5" /> Comment
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busyActionId === v.id}
-                          onClick={() => handlePostComment(v.id, true)}
-                          className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-[#F5C518]/15 hover:bg-[#F5C518]/25 border border-[#F5C518]/35 text-[#F5C518] text-xs font-bold"
-                        >
-                          <Send className="w-3.5 h-3.5" /> Request Changes
-                        </button>
-                      </div>
-                    )}
+                  <div className="space-y-1">
+                    {dayItems.map((v) => renderCalendarChip(v, true))}
                   </div>
                 </div>
               );
-            })
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Main View: WEEK CALENDAR */}
+      {viewMode === 'week' && (
+        <div className="grid grid-cols-1 md:grid-cols-7 gap-3">
+          {weekDays.map((day) => {
+            const key = localDateKey(day);
+            const isToday = key === todayKey;
+            const dayItems = variantsByDateKey.get(key) ?? [];
+            return (
+              <div
+                key={key}
+                className={`rounded-[20px] bg-[#111115] border p-3 min-h-[260px] flex flex-col gap-2 ${
+                  isToday ? 'border-[#EE4216]' : 'border-[#22222B]'
+                }`}
+              >
+                <div className="pb-2 border-b border-[#1E1E26] flex items-center justify-between">
+                  <div>
+                    <p className="text-[10px] font-bold uppercase text-zinc-500">
+                      {day.toLocaleDateString('en-GB', { weekday: 'short' })}
+                    </p>
+                    <p className="text-sm font-extrabold text-white">
+                      {day.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}
+                    </p>
+                  </div>
+                  {isToday && (
+                    <span className="px-2 py-0.5 rounded-full bg-[#EE4216] text-[10px] font-extrabold text-white">
+                      Today
+                    </span>
+                  )}
+                </div>
+                <div className="space-y-2 flex-1">
+                  {dayItems.length === 0 ? (
+                    <p className="text-[11px] text-zinc-600 italic pt-2">No posts</p>
+                  ) : (
+                    dayItems.map((v) => renderCalendarChip(v, false))
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Main View: LIST */}
+      {viewMode === 'list' && (
+        <div className="space-y-3">
+          {filteredVariants.length === 0 ? (
+            <div className="rounded-[22px] bg-[#111115] border border-[#22222B] p-10 text-center text-xs text-zinc-400">
+              No posts match your current filters.
+            </div>
+          ) : (
+            filteredVariants.map((v) => renderVariantFullCard(v))
           )}
         </div>
-      ) : (
-        /* Durable PostgreSQL Publish Jobs Ledger */
+      )}
+
+      {/* Secondary View: DURABLE PUBLISH JOBS */}
+      {viewMode === 'jobs' && (
         <div className="rounded-[22px] bg-[#111115] border border-[#22222B] p-5 space-y-3">
           <h3 className="text-sm font-extrabold text-white flex items-center gap-2">
             <Terminal className="w-4 h-4 text-[#F5C518]" />
@@ -713,7 +1103,7 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
           </h3>
           {publishJobs.length === 0 ? (
             <p className="text-xs text-zinc-400">
-              No durable auto-publish jobs queued yet. Jobs require ENCIF approval on the current version and an admin-enabled Connected account.
+              No durable auto-publish jobs queued yet. Automatic posts only record Published after the platform API confirms success.
             </p>
           ) : (
             <div className="space-y-2">
@@ -729,8 +1119,8 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
                         {j.idempotencyKey}
                       </p>
                       <p className="text-[10px] text-zinc-400">
-                        Expected v{j.expectedContentVersion} · Attempts {j.attempts}/{j.maxAttempts} · Next attempt{' '}
-                        {new Date(j.nextAttemptAt).toLocaleString()}
+                        Expected v{j.expectedContentVersion} · Attempts {j.attempts}/{j.maxAttempts}{' '}
+                        · Next attempt {formatDateTimeInTz(j.nextAttemptAt, tz)}
                       </p>
                       {j.lastErrorMessage && (
                         <p className="text-[11px] text-rose-300 mt-1">{j.lastErrorMessage}</p>
@@ -757,7 +1147,74 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
         </div>
       )}
 
-      {/* Full In-Place Edit Draft Modal (Caption, Format, Media, Schedule — zero duplicates!) */}
+      {/* Clicked Calendar Entry Detail Modal */}
+      {selectedVariant && (
+        <div className="fixed inset-0 z-40 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="w-full max-w-3xl rounded-[26px] bg-[#101014] border border-[#2A2A36] p-5 space-y-4 shadow-2xl my-auto">
+            <div className="flex items-center justify-between pb-2 border-b border-[#1E1E27]">
+              <span className="text-xs font-bold uppercase tracking-wider text-zinc-400">
+                Post Details · {workspace.name} ({tz})
+              </span>
+              <button
+                type="button"
+                onClick={() => setSelectedVariantId(null)}
+                className="p-1.5 rounded-lg bg-[#1A1A22] text-zinc-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {renderVariantFullCard(selectedVariant)}
+
+            {/* Attached Media Previews inside Detail Inspector */}
+            {selectedVariant.assetIds.length > 0 && (
+              <div className="rounded-2xl bg-[#15151C] border border-[#242430] p-4 space-y-2.5">
+                <p className="text-xs font-bold text-white">Attached Media</p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {assets
+                    .filter((a) => selectedVariant.assetIds.includes(a.id))
+                    .map((asset) => (
+                      <div
+                        key={asset.id}
+                        className="rounded-xl bg-[#111116] border border-[#262632] p-2.5 flex items-center justify-between gap-3"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          {asset.mediaType === 'IMAGE' ? (
+                            <img
+                              src={asset.downloadUrl}
+                              alt={asset.title}
+                              className="w-12 h-12 rounded-lg object-cover shrink-0 border border-white/10"
+                            />
+                          ) : (
+                            <div className="w-12 h-12 rounded-lg bg-[#1C1C26] flex items-center justify-center shrink-0">
+                              <Film className="w-5 h-5 text-zinc-300" />
+                            </div>
+                          )}
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-white truncate">{asset.title}</p>
+                            <p className="text-[10px] text-zinc-400 truncate">
+                              {asset.fileName} · {asset.aspectRatio}
+                            </p>
+                          </div>
+                        </div>
+                        <a
+                          href={asset.downloadUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#1E1E28] hover:bg-[#2A2A38] text-xs font-bold text-white shrink-0"
+                        >
+                          <Download className="w-3.5 h-3.5" /> Download
+                        </a>
+                      </div>
+                    ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Full In-Place Edit Draft Modal */}
       {editingVariant && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
           <form
@@ -772,7 +1229,9 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
                     Edit Existing Draft (v{editingVariant.contentVersion})
                   </h3>
                   <p className="text-xs text-zinc-400">
-                    Updates this exact draft in place and revalidates automatically — no duplicate created.
+                    Destination: {workspace.name} ·{' '}
+                    {accounts.find((a) => a.id === editingVariant.accountId)?.displayName ||
+                      editingVariant.platformId}
                   </p>
                 </div>
               </div>
@@ -787,12 +1246,11 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
 
             {editingVariant.encifApproved && (
               <div className="rounded-xl bg-[#EE4216]/12 border border-[#EE4216]/35 p-3 text-xs text-[#FF8968]">
-                This draft is currently ENCIF-approved (v{editingVariant.approvedVersion}). Editing copy, format, or media bumps the version to v
-                {editingVariant.contentVersion + 1}, revokes approval, and cancels any queued publishing job automatically.
+                This draft is currently approved (v{editingVariant.approvedVersion}). Editing copy, format, or media increments to v
+                {editingVariant.contentVersion + 1}, revokes approval, and cancels any queued publishing job.
               </div>
             )}
 
-            {/* Format & Schedule Row */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div
                 className={
@@ -825,7 +1283,7 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
                 }
               >
                 <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1 flex items-center gap-1">
-                  <CalendarClock className="w-3.5 h-3.5 text-[#F5C518]" /> Schedule Time
+                  <CalendarClock className="w-3.5 h-3.5 text-[#F5C518]" /> Planned Schedule ({tz})
                 </label>
                 <input
                   type="datetime-local"
@@ -836,7 +1294,6 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
               </div>
             </div>
 
-            {/* Media Picker & Direct Upload Section */}
             <div
               className={`rounded-2xl bg-[#16161E] border p-4 space-y-3 ${
                 editFocusSection === 'media'
@@ -850,7 +1307,7 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
                     Attached Media ({editAssetIds.length} selected)
                   </p>
                   <p className="text-[11px] text-zinc-400">
-                    Select from Content Bank or upload a new flyer/video directly to clear media blockers.
+                    Attach from Content Bank or upload a flyer/video directly to clear media errors.
                   </p>
                 </div>
                 <label className="cursor-pointer inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#EE4216] hover:bg-[#FF5226] text-white text-xs font-bold">
@@ -867,7 +1324,7 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
 
               {assets.length === 0 ? (
                 <p className="text-xs text-zinc-500">
-                  No files in {workspace.name} Content Bank yet — use “Upload & Attach Media” above.
+                  No files in {workspace.name} Content Bank yet — use “Upload & Attach Media”.
                 </p>
               ) : (
                 <div className="flex flex-wrap gap-2 max-h-32 overflow-y-auto pr-1">
@@ -884,10 +1341,10 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
                               : [...prev, asset.id]
                           )
                         }
-                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all ${
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border ${
                           selected
                             ? 'bg-[#4ADE80]/15 border-[#4ADE80]/50 text-[#86EFAC]'
-                            : 'bg-[#111116] border-[#292936] text-zinc-300 hover:text-white'
+                            : 'bg-[#111116] border-[#292936] text-zinc-300'
                         }`}
                       >
                         {selected && <Check className="w-3 h-3 text-[#4ADE80]" />}
@@ -904,7 +1361,6 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
               )}
             </div>
 
-            {/* Caption, Headline & Hashtags */}
             <div
               className={`space-y-3 ${
                 editFocusSection === 'caption'
@@ -914,7 +1370,7 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
             >
               <div>
                 <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
-                  Headline / Title
+                  Title
                 </label>
                 <input
                   value={editHeadline}
@@ -922,7 +1378,6 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
                   className="w-full rounded-xl bg-[#181820] border border-[#282834] px-3 py-2 text-xs text-white"
                 />
               </div>
-
               <div>
                 <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
                   Caption
@@ -935,10 +1390,9 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
                   className="w-full rounded-xl bg-[#181820] border border-[#282834] px-3 py-2 text-xs text-white"
                 />
               </div>
-
               <div>
                 <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
-                  Hashtags (space-separated)
+                  Hashtags
                 </label>
                 <input
                   value={editHashtags}
@@ -968,126 +1422,175 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
         </div>
       )}
 
-      {/* Manual Handoff Modal */}
+      {/* Manual Handoff + Mark as Published Modal */}
       {handoffVariant && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-xl rounded-[26px] bg-[#121217] border border-[#2A2A36] p-6 space-y-4 shadow-2xl">
-            <div className="flex items-start justify-between">
-              <div className="flex items-center gap-3">
-                <PlatformBadge platformId={handoffVariant.platformId} size="md" />
-                <div>
-                  <h3 className="text-base font-extrabold text-white">Manual Publishing Handoff</h3>
-                  <p className="text-xs text-zinc-400">
-                    v{handoffVariant.contentVersion} · ENCIF Approval:{' '}
-                    {handoffVariant.encifApproved &&
-                    handoffVariant.approvedVersion === handoffVariant.contentVersion
-                      ? 'Approved ✓'
-                      : 'Required before logging live URL'}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setHandoffVariant(null)}
-                className="text-xs font-bold text-zinc-400 hover:text-white px-2.5 py-1 rounded-lg bg-[#1C1C24]"
-              >
-                Close
-              </button>
-            </div>
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="w-full max-w-xl rounded-[26px] bg-[#121217] border border-[#2A2A36] p-6 space-y-4 shadow-2xl my-auto">
+            {(() => {
+              const acc = accounts.find((a) => a.id === handoffVariant.accountId);
+              const adapter = adapterRegistry.get(
+                handoffVariant.platformId.toLowerCase() as PlatformId
+              );
+              return (
+                <>
+                  <div className="flex items-start justify-between">
+                    <div className="flex items-center gap-3">
+                      <PlatformBadge platformId={handoffVariant.platformId} size="md" />
+                      <div>
+                        <h3 className="text-base font-extrabold text-white">
+                          Manual Handoff · {getWrittenStatusLabel(handoffVariant.status)}
+                        </h3>
+                        <p className="text-xs text-zinc-400">
+                          Downloading assets or passing the scheduled time never marks a post as Published.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setHandoffVariant(null)}
+                      className="text-xs font-bold text-zinc-400 hover:text-white px-2.5 py-1 rounded-lg bg-[#1C1C24]"
+                    >
+                      Close
+                    </button>
+                  </div>
 
-            <div className="rounded-2xl bg-[#181820] border border-[#282834] p-4 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-bold uppercase text-zinc-400">Final Caption</span>
-                <button
-                  type="button"
-                  onClick={() => copyCaption(handoffVariant)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#252532] text-xs font-bold text-white"
-                >
-                  <ClipboardCopy className="w-3.5 h-3.5 text-[#F5C518]" />
-                  {copiedId === handoffVariant.id ? 'Copied!' : 'Copy Caption'}
-                </button>
-              </div>
-              <p className="text-xs text-zinc-200 whitespace-pre-line max-h-36 overflow-y-auto">
-                {handoffVariant.headline ? `${handoffVariant.headline}\n\n` : ''}
-                {handoffVariant.caption}
-                {handoffVariant.hashtags.length ? `\n\n${handoffVariant.hashtags.join(' ')}` : ''}
-              </p>
-            </div>
+                  {/* Exact Destination Box */}
+                  <div className="rounded-2xl bg-[#171720] border border-[#2B2B39] p-3.5 text-xs space-y-1">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                      Post To Exact Destination
+                    </span>
+                    <p className="text-sm font-extrabold text-white">
+                      {workspace.name} → {adapter.name} → {acc?.displayName || adapter.name}
+                    </p>
+                    {acc?.handle && (
+                      <p className="font-mono text-[11px] text-[#F5C518]">{acc.handle}</p>
+                    )}
+                  </div>
 
-            <div className="rounded-2xl bg-[#181820] border border-[#282834] p-4 space-y-2">
-              <p className="text-xs font-bold text-white">Attached Media Files</p>
-              {handoffVariant.assetIds.length === 0 ? (
-                <p className="text-[11px] text-zinc-400">Text-only post (no media attached).</p>
-              ) : (
-                <div className="flex flex-wrap gap-2">
-                  {assets
-                    .filter((a) => handoffVariant.assetIds.includes(a.id))
-                    .map((asset) => (
-                      <a
-                        key={asset.id}
-                        href={asset.downloadUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#EE4216] text-white text-xs font-bold"
+                  {/* Approved Caption */}
+                  <div className="rounded-2xl bg-[#181820] border border-[#282834] p-4 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold uppercase text-zinc-400">
+                        Approved Caption (v{handoffVariant.contentVersion})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => copyCaption(handoffVariant)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#252532] text-xs font-bold text-white"
                       >
-                        <Download className="w-3.5 h-3.5" /> {asset.fileName}
-                      </a>
-                    ))}
-                </div>
-              )}
-            </div>
+                        <ClipboardCopy className="w-3.5 h-3.5 text-[#F5C518]" />
+                        {copiedId === handoffVariant.id ? 'Copied!' : 'Copy Caption'}
+                      </button>
+                    </div>
+                    <p className="text-xs text-zinc-200 whitespace-pre-line max-h-36 overflow-y-auto">
+                      {handoffVariant.headline ? `${handoffVariant.headline}\n\n` : ''}
+                      {handoffVariant.caption}
+                      {handoffVariant.hashtags.length
+                        ? `\n\n${handoffVariant.hashtags.join(' ')}`
+                        : ''}
+                    </p>
+                  </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-[11px] font-semibold text-zinc-400 mb-1 flex items-center gap-1">
-                  <Bell className="w-3.5 h-3.5 text-[#F5C518]" /> Reminder Time
-                </label>
-                <input
-                  type="datetime-local"
-                  value={reminderDraft}
-                  onChange={(e) => setReminderDraft(e.target.value)}
-                  className="w-full rounded-xl bg-[#181820] border border-[#282834] px-3 py-2 text-xs text-white"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] font-semibold text-zinc-400 mb-1">Note</label>
-                <input
-                  value={reminderNoteDraft}
-                  onChange={(e) => setReminderNoteDraft(e.target.value)}
-                  className="w-full rounded-xl bg-[#181820] border border-[#282834] px-3 py-2 text-xs text-white"
-                />
-              </div>
-            </div>
+                  {/* Downloadable Media */}
+                  <div className="rounded-2xl bg-[#181820] border border-[#282834] p-4 space-y-2">
+                    <p className="text-xs font-bold text-white">Downloadable Media</p>
+                    {handoffVariant.assetIds.length === 0 ? (
+                      <p className="text-[11px] text-zinc-400">No media attached.</p>
+                    ) : (
+                      <div className="flex flex-wrap gap-2">
+                        {assets
+                          .filter((a) => handoffVariant.assetIds.includes(a.id))
+                          .map((asset) => (
+                            <a
+                              key={asset.id}
+                              href={asset.downloadUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#EE4216] text-white text-xs font-bold"
+                            >
+                              <Download className="w-3.5 h-3.5" /> {asset.fileName}
+                            </a>
+                          ))}
+                      </div>
+                    )}
+                  </div>
 
-            <div>
-              <label className="block text-[11px] font-semibold text-zinc-400 mb-1 flex items-center gap-1">
-                <Link2 className="w-3.5 h-3.5 text-[#4ADE80]" /> Live Post URL
-              </label>
-              <input
-                placeholder="https://..."
-                value={liveUrlDraft}
-                onChange={(e) => setLiveUrlDraft(e.target.value)}
-                className="w-full rounded-xl bg-[#181820] border border-[#282834] px-3.5 py-2.5 text-xs text-white font-mono"
-              />
-            </div>
+                  {/* Mark as Published (Actual Publication Time + Live URL) */}
+                  <div className="rounded-2xl bg-[#151A17] border border-[#4ADE80]/30 p-4 space-y-3">
+                    <p className="text-xs font-extrabold text-[#4ADE80]">
+                      Mark as Published (Record Actual Time & Live URL)
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-zinc-300 mb-1">
+                          Actual Publication Time ({tz})
+                        </label>
+                        <input
+                          type="datetime-local"
+                          value={publishedAtDraft}
+                          onChange={(e) => setPublishedAtDraft(e.target.value)}
+                          className="w-full rounded-xl bg-[#101014] border border-[#2A2A36] px-3 py-2 text-xs text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-zinc-300 mb-1 flex items-center gap-1">
+                          <Link2 className="w-3.5 h-3.5 text-[#4ADE80]" /> Live Post URL
+                        </label>
+                        <input
+                          placeholder="https://..."
+                          value={liveUrlDraft}
+                          onChange={(e) => setLiveUrlDraft(e.target.value)}
+                          className="w-full rounded-xl bg-[#101014] border border-[#2A2A36] px-3 py-2 text-xs text-white font-mono"
+                        />
+                      </div>
+                    </div>
+                  </div>
 
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => handleSaveManualHandoff(false)}
-                className="px-4 py-2 rounded-xl bg-[#1D1D26] text-xs font-bold text-zinc-200"
-              >
-                Save Reminder
-              </button>
-              <button
-                type="button"
-                disabled={!liveUrlDraft.trim()}
-                onClick={() => handleSaveManualHandoff(true)}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#4ADE80] disabled:opacity-40 text-[#09090B] text-xs font-extrabold"
-              >
-                <CheckCircle2 className="w-3.5 h-3.5" /> Record Live URL
-              </button>
-            </div>
+                  {/* Optional Reminder */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-zinc-400 mb-1 flex items-center gap-1">
+                        <Bell className="w-3.5 h-3.5 text-[#F5C518]" /> Posting Reminder
+                      </label>
+                      <input
+                        type="datetime-local"
+                        value={reminderDraft}
+                        onChange={(e) => setReminderDraft(e.target.value)}
+                        className="w-full rounded-xl bg-[#181820] border border-[#282834] px-3 py-2 text-xs text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-zinc-400 mb-1">
+                        Handoff Note
+                      </label>
+                      <input
+                        value={reminderNoteDraft}
+                        onChange={(e) => setReminderNoteDraft(e.target.value)}
+                        className="w-full rounded-xl bg-[#181820] border border-[#282834] px-3 py-2 text-xs text-white"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSaveManualHandoff(false)}
+                      className="px-4 py-2 rounded-xl bg-[#1D1D26] text-xs font-bold text-zinc-200"
+                    >
+                      Save Reminder
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!liveUrlDraft.trim()}
+                      onClick={() => handleSaveManualHandoff(true)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#4ADE80] disabled:opacity-40 text-[#09090B] text-xs font-extrabold"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" /> Mark as Published
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
           </div>
         </div>
       )}

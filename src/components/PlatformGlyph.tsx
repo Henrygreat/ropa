@@ -134,35 +134,35 @@ export const VariantStatusPill: React.FC<{ status: VariantStatus | string }> = (
       cls: 'bg-[#EE4216]/20 text-[#FF7652] border-[#EE4216]/40',
     },
     pending_encif_approval: {
-      label: 'Pending ENCIF Approval',
+      label: 'Pending Approval',
       cls: 'bg-[#F5C518]/15 text-[#F5C518] border-[#F5C518]/35',
     },
     encif_approved: {
-      label: 'ENCIF Approved',
+      label: 'Approved',
       cls: 'bg-[#4ADE80]/15 text-[#4ADE80] border-[#4ADE80]/30',
     },
     scheduled: {
-      label: 'Queued · Durable Job',
-      cls: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
+      label: 'Scheduled',
+      cls: 'bg-sky-500/15 text-sky-300 border-sky-500/35',
     },
     publishing: {
       label: 'Publishing…',
       cls: 'bg-sky-500/20 text-sky-200 border-sky-400/40',
     },
     published_auto: {
-      label: 'Published (Auto)',
+      label: 'Published',
       cls: 'bg-[#4ADE80]/20 text-[#4ADE80] border-[#4ADE80]/40',
     },
     manual_handoff_ready: {
-      label: 'Manual Handoff Ready',
+      label: 'Awaiting Manual Posting',
       cls: 'bg-amber-500/15 text-amber-300 border-amber-500/35',
     },
     published_manual: {
-      label: 'Published (Manual)',
-      cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35',
+      label: 'Published',
+      cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40',
     },
     failed: {
-      label: 'Failed / Needs Review',
+      label: 'Failed',
       cls: 'bg-rose-500/20 text-rose-300 border-rose-500/40',
     },
     archived: {

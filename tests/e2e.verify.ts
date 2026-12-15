@@ -16,7 +16,7 @@ process.env.COOKIE_SECURE = 'false';
 process.env.TOKEN_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 process.env.SESSION_SECRET = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
 process.env.UPLOAD_DIR = TEST_UPLOAD_DIR;
-process.env.DATABASE_URL = `postgresql://postgres:postgres@127.0.0.1:${PG_PORT}/rupa_test?schema=public`;
+process.env.DATABASE_URL = `postgresql://postgres:postgres@127.0.0.1:${PG_PORT}/rupa_test?schema=public&connection_limit=5`;
 
 class CookieJar {
   cookies = new Map<string, string>();
@@ -997,6 +997,276 @@ async function main() {
     pass(
       'Instagram zero-asset blocker, in-place flyer fix, revalidation, approval & archive',
       '0-asset IG=NEEDS_PRODUCTION (Attach an image, approve=409) -> attach flyer on same ID cleared blocker (no duplicate) -> approved -> edit revoked approval -> archived (reviewer=403, published=409)'
+    );
+
+    // T8: LoveWorld Telford Sunday Service E2E (Brand Profile generation, zero-asset IG flyer fix,
+    // Scheduled FB, Published FB, Awaiting Manual Posting IG, Mark as Published, Workspace Isolation)
+    const { generateBrandAdaptedDraft, generateBrandHashtags } = await import(
+      '../src/adapters/brandGenerator.js'
+    );
+
+    const lwWsRes = await reqJson(baseUrl, adminJar, 'POST', '/api/workspaces', {
+      name: 'LoveWorld Telford',
+      industry: 'Church & Community Ministry',
+      timezone: 'Europe/London',
+      brandLocation: 'Telford, Shropshire, UK',
+      brandTone: 'Warm, welcoming, faith-filled and community-focused',
+      brandAudience: 'Families, young adults and local residents in Telford',
+      approvedFacts: [
+        'Sunday Service at 10:00 AM',
+        'Telford, Shropshire',
+        "Children's church and warm welcome refreshments",
+      ],
+      tier: 'TIER_550',
+    });
+    assert.equal(lwWsRes.status, 201);
+    const lwWs = lwWsRes.json.workspace;
+    assert.equal(lwWs.timezone, 'Europe/London');
+
+    // Verify brand-profile generation produces church-specific hashtags & zero unrelated template tags
+    const fbGen = generateBrandAdaptedDraft({
+      brand: lwWs,
+      brief: {
+        title: 'Sunday Service Invitation',
+        coreIdea: 'Join us this Sunday for uplifting worship, the Word, and warm fellowship.',
+        callToAction: 'Bring a friend this Sunday at 10:00 AM',
+      },
+      platformId: 'facebook',
+      formatId: 'fb_page_update',
+      maxCaptionChars: 63206,
+      maxHashtags: 4,
+      accountDisplayName: 'LoveWorld Telford Facebook (Test)',
+    });
+    const igGen = generateBrandAdaptedDraft({
+      brand: lwWs,
+      brief: {
+        title: 'Sunday Service Invitation',
+        coreIdea: 'Join us this Sunday for uplifting worship, the Word, and warm fellowship.',
+        callToAction: 'Bring a friend this Sunday at 10:00 AM',
+      },
+      platformId: 'instagram',
+      formatId: 'ig_carousel',
+      maxCaptionChars: 2200,
+      maxHashtags: 15,
+      accountDisplayName: 'LoveWorld Telford Instagram (Test)',
+    });
+
+    assert.ok(fbGen.hashtags.includes('#LoveWorldTelford'), `Expected #LoveWorldTelford in ${fbGen.hashtags}`);
+    assert.ok(igGen.hashtags.includes('#SundayService'), `Expected #SundayService in ${igGen.hashtags}`);
+    assert.ok(igGen.hashtags.includes('#TelfordChurch'), `Expected #TelfordChurch in ${igGen.hashtags}`);
+    for (const bad of ['#SmallBatchCraft', '#DesignLed', '#ENCIF', 'example.com']) {
+      assert.ok(!fbGen.caption.includes(bad) && !fbGen.hashtags.includes(bad));
+      assert.ok(!igGen.caption.includes(bad) && !igGen.hashtags.includes(bad));
+    }
+
+    // Verify low-context brief with minimal brand profile leaves hashtags blank
+    const sparseTags = generateBrandHashtags(
+      { name: 'Client', industry: 'General' },
+      { title: 'Update', coreIdea: 'Hello' },
+      'instagram',
+      15
+    );
+    assert.equal(sparseTags.length, 0);
+
+    // Create test-only accounts inside LoveWorld Telford (NEVER live church accounts)
+    const lwFbTestAcc = await prisma.connectedAccount.create({
+      data: {
+        workspaceId: lwWs.id,
+        platformId: 'FACEBOOK',
+        displayName: 'LoveWorld Telford Facebook (Test)',
+        handle: '@loveworldtelford.test',
+        accountType: 'Facebook Page',
+        connected: true,
+        verifiedLiveApi: true,
+        connectionState: 'CONNECTED',
+        publishingMode: 'AUTO_PUBLISH',
+        externalAccountId: 'fb_test_loveworld_telford',
+        autoPublishEnabled: true,
+        isTestAccount: true,
+        grantedScopes: ['pages_show_list', 'pages_read_engagement', 'pages_manage_posts'],
+        encryptedAccessToken: encryptSecret('test-fb-token-only'),
+        tokenExpiresAt: new Date(Date.now() + 86400 * 1000),
+      },
+    });
+
+    const lwIgManualRes = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/accounts/manual`, {
+      platformId: 'INSTAGRAM',
+      displayName: 'LoveWorld Telford Instagram (Test)',
+      handle: '@loveworldtelford.test',
+      accountType: 'Manual Destination',
+    });
+    assert.equal(lwIgManualRes.status, 201);
+    const lwIgAccId = lwIgManualRes.json.account.id;
+
+    // 1) Create Instagram Sunday Service draft with ZERO assets + Scheduled Facebook post + Published Facebook post
+    const lwCamp = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/campaigns`, {
+      title: 'LoveWorld Telford Sunday Service',
+      coreIdea: 'Join us this Sunday for uplifting worship, the Word, and warm fellowship.',
+      variants: [
+        {
+          accountId: lwIgAccId,
+          platformId: 'INSTAGRAM',
+          formatId: 'ig_carousel',
+          headline: igGen.headline,
+          caption: igGen.caption,
+          hashtags: igGen.hashtags,
+          assetIds: [], // ZERO assets!
+          scheduledFor: '2026-12-19T18:00:00.000Z',
+          submitForApproval: true,
+        },
+        {
+          accountId: lwFbTestAcc.id,
+          platformId: 'FACEBOOK',
+          formatId: 'fb_page_update',
+          headline: 'Sunday Service Reminder (Scheduled)',
+          caption: fbGen.caption,
+          hashtags: fbGen.hashtags,
+          assetIds: [],
+          scheduledFor: '2026-12-20T09:00:00.000Z',
+          submitForApproval: true,
+        },
+        {
+          accountId: lwFbTestAcc.id,
+          platformId: 'FACEBOOK',
+          formatId: 'fb_page_update',
+          headline: 'Last Sunday Service Recap (Published)',
+          caption: fbGen.caption,
+          hashtags: fbGen.hashtags,
+          assetIds: [],
+          scheduledFor: '2026-12-13T09:00:00.000Z',
+          submitForApproval: true,
+        },
+      ],
+    });
+    assert.equal(lwCamp.status, 201);
+    const [lwIgDraft, lwFbScheduled, lwFbToPublish] = lwCamp.json.variants;
+
+    // Confirm Instagram zero-asset blocker is visible
+    assert.equal(lwIgDraft.status, 'NEEDS_PRODUCTION');
+    assert.equal(lwIgDraft.productionFlags[0].fixLabel, 'Attach an image');
+
+    // Upload Sunday service flyer, attach it to that SAME draft, refresh snapshot, and approve it
+    const sundayFlyerFd = new FormData();
+    sundayFlyerFd.append('file', new Blob(['sunday service flyer'], { type: 'image/png' }), 'sunday-service-flyer.png');
+    sundayFlyerFd.append('title', 'Sunday Service Flyer');
+    const sundayFlyerUpload = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/assets`, undefined, {
+      formData: sundayFlyerFd,
+    });
+    assert.equal(sundayFlyerUpload.status, 201);
+
+    const lwIgFixed = await reqJson(
+      baseUrl,
+      adminJar,
+      'PATCH',
+      `/api/workspaces/${lwWs.id}/variants/${lwIgDraft.id}`,
+      { assetIds: [sundayFlyerUpload.json.asset.id] }
+    );
+    assert.equal(lwIgFixed.status, 200);
+    assert.equal(lwIgFixed.json.validation.isValid, true);
+    assert.equal(lwIgFixed.json.variant.id, lwIgDraft.id);
+
+    // Simulate refresh: fetch snapshot and confirm flyer persisted & blocker cleared
+    const lwSnapAfterFix = await reqJson(baseUrl, adminJar, 'GET', `/api/workspaces/${lwWs.id}/snapshot`);
+    const refreshedIg = lwSnapAfterFix.json.variants.find((v: any) => v.id === lwIgDraft.id);
+    assert.deepEqual(refreshedIg.assetIds, [sundayFlyerUpload.json.asset.id]);
+    assert.equal(refreshedIg.status, 'DRAFT');
+
+    // Approve Instagram draft -> Awaiting Manual Posting (MANUAL_HANDOFF_READY)
+    const lwIgApproved = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${lwWs.id}/variants/${lwIgDraft.id}/approve`
+    );
+    assert.equal(lwIgApproved.status, 200);
+    assert.equal(lwIgApproved.json.variant.status, 'MANUAL_HANDOFF_READY');
+
+    // Downloading the flyer MUST NOT mark the post as Published
+    const flyerDl = await fetch(`${baseUrl}/api/media/${sundayFlyerUpload.json.asset.id}/file`, {
+      headers: { Cookie: adminJar.header() },
+    });
+    assert.equal(flyerDl.status, 200);
+    const igAfterDownload = await prisma.channelVariant.findUnique({ where: { id: lwIgDraft.id } });
+    assert.equal(igAfterDownload?.status, 'MANUAL_HANDOFF_READY');
+    assert.equal(igAfterDownload?.publishedAt, null);
+
+    // Approve & queue Scheduled Facebook post (future date -> stays SCHEDULED, publishedAt=null)
+    await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/variants/${lwFbScheduled.id}/approve`);
+    const lwFbSchedQueue = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${lwWs.id}/variants/${lwFbScheduled.id}/queue`,
+      { scheduledFor: '2026-12-20T09:00:00.000Z' }
+    );
+    assert.equal(lwFbSchedQueue.status, 201);
+
+    // Approve & queue past-due Facebook post -> remains SCHEDULED until platform confirms via worker!
+    await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/variants/${lwFbToPublish.id}/approve`);
+    await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${lwWs.id}/variants/${lwFbToPublish.id}/queue`,
+      { scheduledFor: '2026-12-13T09:00:00.000Z' }
+    );
+    const beforeWorkerConfirm = await prisma.channelVariant.findUnique({ where: { id: lwFbToPublish.id } });
+    assert.equal(beforeWorkerConfirm?.status, 'SCHEDULED');
+    assert.equal(beforeWorkerConfirm?.publishedAt, null);
+
+    // Run worker with stubbed platform success confirmation -> records Published + actual publishedAt + externalPostUrl
+    await runSinglePollCycle(prisma, 'test-worker-lw', async () => ({
+      kind: 'succeeded',
+      externalPostId: 'fb_post_test_991',
+      externalPostUrl: 'https://www.facebook.com/loveworldtelford.test/posts/991',
+    }));
+
+    const lwFinalSnap = await reqJson(baseUrl, adminJar, 'GET', `/api/workspaces/${lwWs.id}/snapshot`);
+    const snapFbSched = lwFinalSnap.json.variants.find((v: any) => v.id === lwFbScheduled.id);
+    const snapFbPub = lwFinalSnap.json.variants.find((v: any) => v.id === lwFbToPublish.id);
+    const snapIgAwait = lwFinalSnap.json.variants.find((v: any) => v.id === lwIgDraft.id);
+
+    assert.equal(snapFbSched.status, 'SCHEDULED');
+    assert.equal(snapFbSched.publishedAt, null);
+    assert.equal(snapFbSched.scheduledFor.slice(0, 10), '2026-12-20');
+
+    assert.equal(snapFbPub.status, 'PUBLISHED_AUTO');
+    assert.ok(snapFbPub.publishedAt, 'Published auto post must record actual publishedAt');
+    assert.equal(snapFbPub.externalPostUrl, 'https://www.facebook.com/loveworldtelford.test/posts/991');
+
+    assert.equal(snapIgAwait.status, 'MANUAL_HANDOFF_READY');
+    assert.equal(snapIgAwait.publishedAt, null);
+    assert.equal(snapIgAwait.scheduledFor.slice(0, 10), '2026-12-19');
+
+    // Mark manual Instagram post as Published with explicit actual publication time & live URL
+    const manualPubTime = '2026-12-19T18:12:00.000Z';
+    const igManualPub = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${lwWs.id}/variants/${lwIgDraft.id}/manual-handoff`,
+      {
+        livePostUrl: 'https://www.instagram.com/p/test_sunday_service/',
+        publishedAt: manualPubTime,
+        markAsPublished: true,
+      }
+    );
+    assert.equal(igManualPub.status, 200);
+    assert.equal(igManualPub.json.variant.status, 'PUBLISHED_MANUAL');
+    assert.equal(igManualPub.json.variant.publishedAt, manualPubTime);
+
+    // Switch to second workspace (Kestrel Private Client) and verify strict per-workspace calendar isolation
+    const ws2Snap = await reqJson(baseUrl, adminJar, 'GET', `/api/workspaces/${ws2Id}/snapshot`);
+    assert.equal(ws2Snap.status, 200);
+    assert.equal(ws2Snap.json.variants.length, 0);
+    assert.ok(
+      lwFinalSnap.json.variants.every((v: any) => v.workspaceId === lwWs.id),
+      'LoveWorld Telford snapshot must contain only its own posts'
+    );
+
+    pass(
+      'LoveWorld Telford Sunday Service E2E (Brand Profile, Flyer Fix, Calendar States & Workspace Isolation)',
+      'Church hashtags generated (sparse=0), 0-asset IG fixed+persisted+approved, download did not publish, FB Scheduled (2026-12-20) + FB Published (actual publishedAt) + IG Awaiting Manual -> Mark as Published, WS2 isolated (0 LW posts)'
     );
 
     console.log('\nALL E2E PRODUCTION VERIFICATION CHECKS PASSED:', results.length);

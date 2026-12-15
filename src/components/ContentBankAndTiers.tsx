@@ -1,13 +1,16 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Building2,
   Check,
   CheckCircle2,
   Download,
   Film,
+  Globe,
   Image as ImageIcon,
   Plus,
+  Save,
   ShieldCheck,
+  Sparkles,
   Upload,
 } from 'lucide-react';
 import { apiRequest, WorkspaceSnapshot } from '../api/client';
@@ -32,12 +35,71 @@ export const ContentBankAndTiers: React.FC<ContentBankAndTiersProps> = ({
   const { workspace, assets, permissions } = snapshot;
   const canApproveMedia = Boolean(permissions.capabilities['content:approve_media']);
   const canManageWorkspace = Boolean(permissions.capabilities['workspace:manage_settings']);
+  const canEditBrandProfile = Boolean(permissions.capabilities['content:manage_drafts']);
 
   const [showNewWs, setShowNewWs] = useState(false);
   const [newWsName, setNewWsName] = useState('');
   const [newWsIndustry, setNewWsIndustry] = useState('');
   const [newWsTier, setNewWsTier] = useState<'TIER_400' | 'TIER_550'>('TIER_550');
   const [uploading, setUploading] = useState(false);
+
+  // Workspace Brand Profile & Time Zone form state
+  const [bpIndustry, setBpIndustry] = useState(workspace.industry || '');
+  const [bpTimezone, setBpTimezone] = useState(workspace.timezone || 'Europe/London');
+  const [bpTone, setBpTone] = useState(workspace.brandTone || '');
+  const [bpAudience, setBpAudience] = useState(workspace.brandAudience || '');
+  const [bpLocation, setBpLocation] = useState(workspace.brandLocation || '');
+  const [bpFacts, setBpFacts] = useState((workspace.approvedFacts || []).join('\n'));
+  const [bpExamples, setBpExamples] = useState((workspace.examplePosts || []).join('\n---\n'));
+  const [savingBrand, setSavingBrand] = useState(false);
+
+  useEffect(() => {
+    setBpIndustry(workspace.industry || '');
+    setBpTimezone(workspace.timezone || 'Europe/London');
+    setBpTone(workspace.brandTone || '');
+    setBpAudience(workspace.brandAudience || '');
+    setBpLocation(workspace.brandLocation || '');
+    setBpFacts((workspace.approvedFacts || []).join('\n'));
+    setBpExamples((workspace.examplePosts || []).join('\n---\n'));
+  }, [
+    workspace.id,
+    workspace.industry,
+    workspace.timezone,
+    workspace.brandTone,
+    workspace.brandAudience,
+    workspace.brandLocation,
+  ]);
+
+  const handleSaveBrandProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingBrand(true);
+    try {
+      await apiRequest(`/api/workspaces/${workspace.id}/brand-profile`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          industry: bpIndustry.trim() || workspace.industry,
+          timezone: bpTimezone.trim() || 'Europe/London',
+          brandTone: bpTone.trim(),
+          brandAudience: bpAudience.trim(),
+          brandLocation: bpLocation.trim(),
+          approvedFacts: bpFacts
+            .split('\n')
+            .map((s) => s.trim())
+            .filter(Boolean),
+          examplePosts: bpExamples
+            .split(/\n---\n/)
+            .map((s) => s.trim())
+            .filter(Boolean),
+        }),
+      });
+      onNotify(`Saved Brand Profile & Time Zone (${bpTimezone}) for ${workspace.name}.`);
+      await onRefreshAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to save brand profile.');
+    } finally {
+      setSavingBrand(false);
+    }
+  };
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -220,6 +282,141 @@ export const ContentBankAndTiers: React.FC<ContentBankAndTiersProps> = ({
           </div>
         )}
       </div>
+
+      {/* Brand Profile & Workspace Time Zone */}
+      <form
+        onSubmit={handleSaveBrandProfile}
+        className="rounded-[24px] bg-[#111115] border border-[#22222B] p-6 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <span className="px-2.5 py-0.5 rounded-full bg-[#EE4216]/15 border border-[#EE4216]/35 text-[#FF7652] text-[11px] font-bold">
+              WORKSPACE BRAND PROFILE & TIME ZONE
+            </span>
+            <h2 className="mt-1.5 text-xl font-extrabold text-white flex items-center gap-2">
+              <Sparkles className="w-5 h-5 text-[#F5C518]" />
+              {workspace.name} — Brand Voice, Approved Facts & Calendar Time Zone
+            </h2>
+            <p className="text-xs text-zinc-400 mt-0.5">
+              Composer uses this profile to tailor captions and hashtags for {workspace.name}, and Calendar & Queue displays all planned and published times in this time zone.
+            </p>
+          </div>
+
+          {canEditBrandProfile && (
+            <button
+              type="submit"
+              disabled={savingBrand}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#4ADE80] hover:bg-[#3BD070] text-[#09090B] text-xs font-extrabold"
+            >
+              <Save className="w-3.5 h-3.5" />
+              {savingBrand ? 'Saving…' : 'Save Brand Profile'}
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+          <div>
+            <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+              Industry / Category
+            </label>
+            <input
+              disabled={!canEditBrandProfile}
+              value={bpIndustry}
+              onChange={(e) => setBpIndustry(e.target.value)}
+              placeholder="e.g. Church & Community Ministry"
+              className="w-full rounded-xl bg-[#17171D] border border-[#282834] px-3 py-2 text-xs text-white disabled:opacity-60"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+              Location
+            </label>
+            <input
+              disabled={!canEditBrandProfile}
+              value={bpLocation}
+              onChange={(e) => setBpLocation(e.target.value)}
+              placeholder="e.g. Telford, Shropshire, UK"
+              className="w-full rounded-xl bg-[#17171D] border border-[#282834] px-3 py-2 text-xs text-white disabled:opacity-60"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1 flex items-center gap-1">
+              <Globe className="w-3.5 h-3.5 text-[#F5C518]" /> Workspace Time Zone
+            </label>
+            <select
+              disabled={!canEditBrandProfile}
+              value={bpTimezone}
+              onChange={(e) => setBpTimezone(e.target.value)}
+              className="w-full rounded-xl bg-[#17171D] border border-[#282834] px-3 py-2 text-xs font-semibold text-white disabled:opacity-60"
+            >
+              <option value="Europe/London">Europe/London (UK)</option>
+              <option value="UTC">UTC</option>
+              <option value="Europe/Dublin">Europe/Dublin</option>
+              <option value="Europe/Paris">Europe/Paris (CET)</option>
+              <option value="America/New_York">America/New_York (ET)</option>
+              <option value="America/Chicago">America/Chicago (CT)</option>
+              <option value="America/Los_Angeles">America/Los_Angeles (PT)</option>
+              <option value="Africa/Lagos">Africa/Lagos (WAT)</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          <div>
+            <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+              Brand Tone & Voice
+            </label>
+            <input
+              disabled={!canEditBrandProfile}
+              value={bpTone}
+              onChange={(e) => setBpTone(e.target.value)}
+              placeholder="e.g. Warm, welcoming, faith-filled and community-focused"
+              className="w-full rounded-xl bg-[#17171D] border border-[#282834] px-3 py-2 text-xs text-white disabled:opacity-60"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+              Primary Audience
+            </label>
+            <input
+              disabled={!canEditBrandProfile}
+              value={bpAudience}
+              onChange={(e) => setBpAudience(e.target.value)}
+              placeholder="e.g. Families, young adults and local residents in Telford"
+              className="w-full rounded-xl bg-[#17171D] border border-[#282834] px-3 py-2 text-xs text-white disabled:opacity-60"
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          <div>
+            <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+              Approved Facts (1 per line — times, address, key info)
+            </label>
+            <textarea
+              disabled={!canEditBrandProfile}
+              rows={4}
+              value={bpFacts}
+              onChange={(e) => setBpFacts(e.target.value)}
+              placeholder="Sunday Service at 10:00 AM&#10;Children's church available&#10;Warm welcome refreshments after service"
+              className="w-full rounded-xl bg-[#17171D] border border-[#282834] px-3 py-2 text-xs text-zinc-200 disabled:opacity-60"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+              Example Posts (separate multiple examples with --- on a new line)
+            </label>
+            <textarea
+              disabled={!canEditBrandProfile}
+              rows={4}
+              value={bpExamples}
+              onChange={(e) => setBpExamples(e.target.value)}
+              placeholder="Paste 1–2 past captions that reflect your preferred style..."
+              className="w-full rounded-xl bg-[#17171D] border border-[#282834] px-3 py-2 text-xs text-zinc-200 disabled:opacity-60"
+            />
+          </div>
+        </div>
+      </form>
 
       {/* £400 & £550 Service Configurations */}
       <div className="rounded-[24px] bg-[#111115] border border-[#22222B] p-6 space-y-5">

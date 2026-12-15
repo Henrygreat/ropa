@@ -303,6 +303,7 @@ export async function processClaimedJob(
         where: { id: variant.id },
         data: {
           status: 'PUBLISHED_AUTO',
+          publishedAt: now,
           externalPostId: outcome.externalPostId,
           externalPostUrl: outcome.externalPostUrl,
           lastAttemptAt: now,

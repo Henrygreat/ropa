@@ -64,6 +64,12 @@ const createWorkspaceSchema = z.object({
   name: z.string().min(2).max(120),
   industry: z.string().min(2).max(120),
   website: z.string().url().optional().or(z.literal('')),
+  timezone: z.string().min(2).max(80).optional().default('Europe/London'),
+  brandTone: z.string().max(400).optional().default(''),
+  brandAudience: z.string().max(400).optional().default(''),
+  brandLocation: z.string().max(240).optional().default(''),
+  approvedFacts: z.array(z.string().max(300)).max(25).optional().default([]),
+  examplePosts: z.array(z.string().max(1500)).max(10).optional().default([]),
   tier: z.enum(['TIER_400', 'TIER_550']).default('TIER_400'),
   encifApprovalLead: z.string().min(2).max(120).optional(),
 });
@@ -86,6 +92,12 @@ workspacesAndContentRouter.post(
           name: parsed.data.name.trim(),
           industry: parsed.data.industry.trim(),
           website: parsed.data.website?.trim() || null,
+          timezone: parsed.data.timezone.trim() || 'Europe/London',
+          brandTone: parsed.data.brandTone.trim() || null,
+          brandAudience: parsed.data.brandAudience.trim() || null,
+          brandLocation: parsed.data.brandLocation.trim() || null,
+          approvedFacts: parsed.data.approvedFacts.map((s) => s.trim()).filter(Boolean),
+          examplePosts: parsed.data.examplePosts.map((s) => s.trim()).filter(Boolean),
           tier,
           monthlyPostAllowance: allowance,
           encifApprovalMandatory: true,
@@ -112,6 +124,12 @@ const updateWorkspaceSchema = z.object({
   name: z.string().min(2).max(120).optional(),
   industry: z.string().min(2).max(120).optional(),
   website: z.string().url().optional().or(z.literal('')),
+  timezone: z.string().min(2).max(80).optional(),
+  brandTone: z.string().max(400).optional(),
+  brandAudience: z.string().max(400).optional(),
+  brandLocation: z.string().max(240).optional(),
+  approvedFacts: z.array(z.string().max(300)).max(25).optional(),
+  examplePosts: z.array(z.string().max(1500)).max(10).optional(),
   tier: z.enum(['TIER_400', 'TIER_550']).optional(),
 });
 
@@ -130,10 +148,66 @@ workspacesAndContentRouter.patch(
       if (parsed.data.name) data.name = parsed.data.name.trim();
       if (parsed.data.industry) data.industry = parsed.data.industry.trim();
       if (parsed.data.website !== undefined) data.website = parsed.data.website.trim() || null;
+      if (parsed.data.timezone) data.timezone = parsed.data.timezone.trim();
+      if (parsed.data.brandTone !== undefined) data.brandTone = parsed.data.brandTone.trim() || null;
+      if (parsed.data.brandAudience !== undefined)
+        data.brandAudience = parsed.data.brandAudience.trim() || null;
+      if (parsed.data.brandLocation !== undefined)
+        data.brandLocation = parsed.data.brandLocation.trim() || null;
+      if (parsed.data.approvedFacts !== undefined)
+        data.approvedFacts = parsed.data.approvedFacts.map((s) => s.trim()).filter(Boolean);
+      if (parsed.data.examplePosts !== undefined)
+        data.examplePosts = parsed.data.examplePosts.map((s) => s.trim()).filter(Boolean);
       if (parsed.data.tier) {
         data.tier = parsed.data.tier;
         data.monthlyPostAllowance = parsed.data.tier === 'TIER_550' ? 24 : 12;
       }
+
+      const workspace = await prisma.clientWorkspace.update({
+        where: { id: req.params.workspaceId },
+        data,
+      });
+      return res.json({ workspace });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+const brandProfileSchema = z.object({
+  industry: z.string().min(2).max(120).optional(),
+  timezone: z.string().min(2).max(80).optional(),
+  brandTone: z.string().max(400).optional(),
+  brandAudience: z.string().max(400).optional(),
+  brandLocation: z.string().max(240).optional(),
+  approvedFacts: z.array(z.string().max(300)).max(25).optional(),
+  examplePosts: z.array(z.string().max(1500)).max(10).optional(),
+});
+
+// Authorised ENCIF Admins & Account Managers can update the client Brand Profile & Time Zone
+workspacesAndContentRouter.patch(
+  '/workspaces/:workspaceId/brand-profile',
+  requireAuth,
+  requireCsrf,
+  requireWorkspaceCapability('content:manage_drafts'),
+  async (req, res, next) => {
+    try {
+      const parsed = brandProfileSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Invalid brand profile payload.' });
+      }
+      const data: Record<string, unknown> = {};
+      if (parsed.data.industry) data.industry = parsed.data.industry.trim();
+      if (parsed.data.timezone) data.timezone = parsed.data.timezone.trim();
+      if (parsed.data.brandTone !== undefined) data.brandTone = parsed.data.brandTone.trim() || null;
+      if (parsed.data.brandAudience !== undefined)
+        data.brandAudience = parsed.data.brandAudience.trim() || null;
+      if (parsed.data.brandLocation !== undefined)
+        data.brandLocation = parsed.data.brandLocation.trim() || null;
+      if (parsed.data.approvedFacts !== undefined)
+        data.approvedFacts = parsed.data.approvedFacts.map((s) => s.trim()).filter(Boolean);
+      if (parsed.data.examplePosts !== undefined)
+        data.examplePosts = parsed.data.examplePosts.map((s) => s.trim()).filter(Boolean);
 
       const workspace = await prisma.clientWorkspace.update({
         where: { id: req.params.workspaceId },
@@ -1073,6 +1147,8 @@ const manualHandoffSchema = z.object({
   reminderAt: z.string().optional(),
   reminderNote: z.string().max(500).optional(),
   livePostUrl: z.string().url().optional().or(z.literal('')),
+  publishedAt: z.string().optional(),
+  markAsPublished: z.boolean().optional().default(false),
 });
 
 workspacesAndContentRouter.post(
@@ -1093,15 +1169,33 @@ workspacesAndContentRouter.post(
       if (!variant) {
         return res.status(404).json({ error: 'Variant not found in this workspace.' });
       }
+      if (variant.status === 'ARCHIVED') {
+        return res.status(409).json({ error: 'Archived drafts cannot be marked published.' });
+      }
 
       const liveUrl = parsed.data.livePostUrl?.trim() || null;
-      if (liveUrl && (!variant.encifApproved || variant.approvedVersion !== variant.contentVersion)) {
-        return res.status(409).json({
-          error: 'Current content version must have ENCIF final approval before logging a live manual URL.',
-        });
+      const shouldMarkPublished = Boolean(liveUrl) || parsed.data.markAsPublished;
+
+      if (shouldMarkPublished) {
+        if (!liveUrl) {
+          return res.status(400).json({
+            error: 'A live post URL is required to mark a manual post as Published.',
+          });
+        }
+        if (!variant.encifApproved || variant.approvedVersion !== variant.contentVersion) {
+          return res.status(409).json({
+            error: 'Current content version must have ENCIF final approval before marking as Published.',
+          });
+        }
       }
 
       const reminderDate = parsed.data.reminderAt ? new Date(parsed.data.reminderAt) : null;
+      const actualPubDate = shouldMarkPublished
+        ? parsed.data.publishedAt && !Number.isNaN(new Date(parsed.data.publishedAt).getTime())
+          ? new Date(parsed.data.publishedAt)
+          : new Date()
+        : variant.publishedAt;
+
       const updated = await prisma.channelVariant.update({
         where: { id: variant.id },
         data: {
@@ -1112,7 +1206,12 @@ workspacesAndContentRouter.post(
           manualNote: parsed.data.reminderNote ?? variant.manualNote,
           liveManualUrl: liveUrl ?? variant.liveManualUrl,
           externalPostUrl: liveUrl ?? variant.externalPostUrl,
-          status: liveUrl ? 'PUBLISHED_MANUAL' : variant.encifApproved ? 'MANUAL_HANDOFF_READY' : variant.status,
+          publishedAt: actualPubDate,
+          status: shouldMarkPublished
+            ? 'PUBLISHED_MANUAL'
+            : variant.encifApproved
+            ? 'MANUAL_HANDOFF_READY'
+            : variant.status,
         },
       });
 

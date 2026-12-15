@@ -10,15 +10,26 @@ Rupa is ENCIF's multi-platform social media workspace with PostgreSQL persistenc
   - **Client Reviewer**: View assigned workspaces, upload brand material, review drafts, comment, and request changes. Final approval, queueing/publishing, integration management, and team management are blocked with HTTP `403`.
 - **Token encryption**: Provider OAuth access/refresh tokens are encrypted server-side with AES-256-GCM (`TOKEN_ENCRYPTION_KEY`) and never returned to the browser or logged.
 
-## Bootstrapping the First ENCIF Admin
-After applying migrations against your PostgreSQL database, run inside the `web` container (or locally with `DATABASE_URL` set):
+## Deployment & First-Time Admin Bootstrap
+
+Access to Rupa is invite-only; there is no public self-registration.
+
+### 1. Apply Migrations & Bootstrap the First ENCIF Admin
+After deploying the Coolify stack and running Prisma migrations against PostgreSQL, bootstrap the initial ENCIF admin from the `web` container (or any environment with `DATABASE_URL` configured):
 ```bash
+npx prisma migrate deploy
+
 BOOTSTRAP_ADMIN_EMAIL="admin@encif.co.uk" \
 BOOTSTRAP_ADMIN_PASSWORD="StrongPassword123!" \
 BOOTSTRAP_ADMIN_NAME="ENCIF Admin" \
 npm run bootstrap:admin
 ```
-Then sign in at `APP_URL`, create client workspaces, and generate one-time expiring invitations in **Settings → Team & Access**.
+Then sign in at `APP_URL` (e.g., `https://rupa.encif.com`), create client workspaces, and issue one-time expiring invitations from **Settings → Team & Access**.
+
+### 2. Public Legal Pages (No Sign-In Required)
+- `GET /terms` — Public Terms of Service page
+- `GET /privacy` — Public Privacy Policy page
+Both routes are accessible while signed out and linked beneath the sign-in form.
 
 ## Migrations, Backup & Rollback Runbook (Coolify / PostgreSQL)
 

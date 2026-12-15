@@ -21,6 +21,7 @@ import { AuthGate } from './components/AuthGate';
 import { CalendarAndQueue } from './components/CalendarAndQueue';
 import { ChannelCatalogView } from './components/ChannelCatalogView';
 import { ContentBankAndTiers } from './components/ContentBankAndTiers';
+import { LegalPage } from './components/LegalPage';
 import { MultiChannelComposer } from './components/MultiChannelComposer';
 import { OAuthConfirmModal } from './components/OAuthConfirmModal';
 import { OverviewDashboard } from './components/OverviewDashboard';
@@ -37,6 +38,9 @@ type NavTab =
   | 'settings';
 
 export function App() {
+  const [pathname, setPathname] = useState<string>(() =>
+    window.location.pathname.replace(/\/+$/, '') || '/'
+  );
   const [auth, setAuth] = useState<AuthMeResponse | null>(null);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>('');
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
@@ -44,6 +48,23 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [loadingSnapshot, setLoadingSnapshot] = useState(false);
   const [pendingOAuthToken, setPendingOAuthToken] = useState<string | null>(null);
+
+  const navigatePath = useCallback((nextPath: string) => {
+    const normalized = nextPath.replace(/\/+$/, '') || '/';
+    if (window.location.pathname !== normalized) {
+      window.history.pushState({}, '', normalized);
+    }
+    setPathname(normalized);
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setPathname(window.location.pathname.replace(/\/+$/, '') || '/');
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -129,6 +150,14 @@ export function App() {
     await refreshAuth();
   };
 
+  // Public legal routes must always render immediately without requiring sign-in
+  if (pathname === '/terms') {
+    return <LegalPage page="terms" onNavigatePath={navigatePath} />;
+  }
+  if (pathname === '/privacy') {
+    return <LegalPage page="privacy" onNavigatePath={navigatePath} />;
+  }
+
   if (!auth) {
     return (
       <div className="min-h-screen bg-[#08080A] text-zinc-400 flex items-center justify-center text-xs">
@@ -138,7 +167,7 @@ export function App() {
   }
 
   if (!auth.authenticated || !auth.user) {
-    return <AuthGate onAuthenticated={refreshAuth} />;
+    return <AuthGate onAuthenticated={refreshAuth} onNavigatePath={navigatePath} />;
   }
 
   const workspaces = auth.workspaces || [];

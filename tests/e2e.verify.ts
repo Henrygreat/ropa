@@ -144,7 +144,20 @@ async function main() {
     const missingApi = await reqJson(baseUrl, null, 'GET', '/api/does-not-exist');
     assert.equal(missingApi.status, 404);
     assert.match(missingApi.contentType, /application\/json/);
-    pass('/healthz, /api/readyz & unknown /api/* return JSON', `healthz=${h.status}, readyz.db=${r.json.database}, unknownApi=${missingApi.status}`);
+
+    // Public legal routes /terms and /privacy must return 200 HTML without authentication
+    const termsRes = await fetch(`${baseUrl}/terms`, { redirect: 'manual' });
+    assert.equal(termsRes.status, 200);
+    assert.match(termsRes.headers.get('content-type') || '', /text\/html/);
+
+    const privacyRes = await fetch(`${baseUrl}/privacy`, { redirect: 'manual' });
+    assert.equal(privacyRes.status, 200);
+    assert.match(privacyRes.headers.get('content-type') || '', /text\/html/);
+
+    pass(
+      '/healthz, /api/readyz, unknown /api/* JSON & signed-out /terms + /privacy HTML',
+      `healthz=${h.status}, readyz.db=${r.json.database}, unknownApi=${missingApi.status}, terms=${termsRes.status}, privacy=${privacyRes.status}`
+    );
 
     // T2: Bootstrap ENCIF Admin & Auth + CSRF protection
     const adminHash = await bcrypt.hash('EncifAdminTest#2026', 10);

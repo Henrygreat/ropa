@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { KeyRound, Lock, ShieldCheck, UserPlus } from 'lucide-react';
+import { Lock, UserPlus } from 'lucide-react';
 import { apiRequest, setCsrfToken } from '../api/client';
 
 interface AuthGateProps {
   onAuthenticated: () => Promise<void>;
+  onNavigatePath: (path: string) => void;
 }
 
 interface InvitePreview {
@@ -17,7 +18,7 @@ interface InvitePreview {
   requiresPasswordSetup: boolean;
 }
 
-export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated }) => {
+export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated, onNavigatePath }) => {
   const params = new URLSearchParams(window.location.search);
   const initialInvite = params.get('invite') || '';
 
@@ -247,20 +248,36 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated }) => {
               <Lock className="w-4 h-4" />
               {busy ? 'Signing in…' : 'Sign In'}
             </button>
-
-            <div className="pt-3 border-t border-[#1F1F28] space-y-2 text-[11px] text-zinc-400">
-              <p className="flex items-center gap-1.5">
-                <ShieldCheck className="w-3.5 h-3.5 text-[#4ADE80] shrink-0" />
-                Access is invite-only. Ask an ENCIF admin for a one-time invitation link.
-              </p>
-              <p className="flex items-center gap-1.5">
-                <KeyRound className="w-3.5 h-3.5 text-[#F5C518] shrink-0" />
-                First deployment? Bootstrap the initial ENCIF admin via{' '}
-                <code className="text-zinc-200 font-mono">npm run bootstrap:admin</code>.
-              </p>
-            </div>
           </form>
         )}
+
+        <div className="pt-4 border-t border-[#1F1F28] flex items-center justify-center gap-4 text-xs text-zinc-400">
+          <a
+            href="/terms"
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+              e.preventDefault();
+              onNavigatePath('/terms');
+            }}
+            className="hover:text-white underline-offset-4 hover:underline transition-colors"
+          >
+            Terms of Service
+          </a>
+          <span className="text-zinc-700" aria-hidden="true">
+            ·
+          </span>
+          <a
+            href="/privacy"
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+              e.preventDefault();
+              onNavigatePath('/privacy');
+            }}
+            className="hover:text-white underline-offset-4 hover:underline transition-colors"
+          >
+            Privacy Policy
+          </a>
+        </div>
       </div>
     </div>
   );

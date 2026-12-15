@@ -61,6 +61,12 @@ If a deployment must be rolled back:
    ```
 4. Bring `web` and `worker` back up and verify `GET /api/readyz` and worker `:8090/healthz`.
 
+## Rupa Content Studio (Planner, Writer & Graphics Studio)
+- **Plan a Month**: Plan 2 or 3 posts/day across connected workspace accounts with channel overrides, per-day overrides, live post-count preview, workspace time zone scheduling, industry-specific content pillars, confirmed events, and week batch approval.
+- **Professional Content Writer**: Generates traceable, brand-voiced hooks, captions, CTAs, and hashtags using `spellingLocale` (`en-GB` / `en-US`), approved facts, and strict format guardrails (single-image flyers never receive carousel/"swipe through" copy). Supports per-element regeneration (`hook`, `caption`, `cta`, `hashtags`) without overwriting approved copy.
+- **Graphics Studio**: Layered HTML5 Canvas designer separating background, supplied photo (preserving people's identity/appearance with focal crop/zoom), workspace logo, typography, and accent shapes. Supports 5 curated layouts, channel-matched PNG/JPEG export sizes, and WCAG contrast / overflow / safe-area / missing-logo preflight checks.
+- **Optional Text & Image Generation Env Vars**: By default Rupa runs with its zero-cost Local Brand Writer and Layered Canvas Renderer. To enable external AI copy or background artwork generation, configure `OPENAI_API_KEY` (`OPENAI_MODEL`) or `GEMINI_API_KEY` (`GEMINI_MODEL`), and optionally `IMAGE_GEN_PROVIDER`, `IMAGE_GEN_API_KEY`, `IMAGE_GEN_MODEL` (see `.env.example`).
+
 ## Verification & Local Build
 ```bash
 npm install

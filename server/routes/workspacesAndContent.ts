@@ -177,14 +177,31 @@ workspacesAndContentRouter.patch(
 const brandProfileSchema = z.object({
   industry: z.string().min(2).max(120).optional(),
   timezone: z.string().min(2).max(80).optional(),
+  spellingLocale: z.enum(['en-GB', 'en-US']).optional(),
+  logoAssetId: z.string().nullable().optional(),
+  brandPrimaryColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+  brandSecondaryColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
   brandTone: z.string().max(400).optional(),
   brandAudience: z.string().max(400).optional(),
   brandLocation: z.string().max(240).optional(),
   approvedFacts: z.array(z.string().max(300)).max(25).optional(),
+  confirmedEvents: z
+    .array(
+      z.object({
+        id: z.string(),
+        title: z.string().min(2).max(140),
+        dateIso: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+        timeLabel: z.string().max(60).optional(),
+        location: z.string().max(180).optional(),
+        notes: z.string().max(300).optional(),
+      })
+    )
+    .max(30)
+    .optional(),
   examplePosts: z.array(z.string().max(1500)).max(10).optional(),
 });
 
-// Authorised ENCIF Admins & Account Managers can update the client Brand Profile & Time Zone
+// Authorised ENCIF Admins & Account Managers can update the client Brand Profile, Logo & Time Zone
 workspacesAndContentRouter.patch(
   '/workspaces/:workspaceId/brand-profile',
   requireAuth,
@@ -196,9 +213,28 @@ workspacesAndContentRouter.patch(
       if (!parsed.success) {
         return res.status(400).json({ error: 'Invalid brand profile payload.' });
       }
+      const { workspaceId } = req.params;
       const data: Record<string, unknown> = {};
       if (parsed.data.industry) data.industry = parsed.data.industry.trim();
       if (parsed.data.timezone) data.timezone = parsed.data.timezone.trim();
+      if (parsed.data.spellingLocale) data.spellingLocale = parsed.data.spellingLocale;
+      if (parsed.data.brandPrimaryColor) data.brandPrimaryColor = parsed.data.brandPrimaryColor;
+      if (parsed.data.brandSecondaryColor)
+        data.brandSecondaryColor = parsed.data.brandSecondaryColor;
+      if (parsed.data.logoAssetId !== undefined) {
+        if (parsed.data.logoAssetId) {
+          const ownedLogo = await prisma.contentAsset.findFirst({
+            where: { id: parsed.data.logoAssetId, workspaceId },
+            select: { id: true },
+          });
+          if (!ownedLogo) {
+            return res.status(403).json({
+              error: 'Workspace logo must be an asset uploaded to this workspace.',
+            });
+          }
+        }
+        data.logoAssetId = parsed.data.logoAssetId;
+      }
       if (parsed.data.brandTone !== undefined) data.brandTone = parsed.data.brandTone.trim() || null;
       if (parsed.data.brandAudience !== undefined)
         data.brandAudience = parsed.data.brandAudience.trim() || null;
@@ -206,11 +242,13 @@ workspacesAndContentRouter.patch(
         data.brandLocation = parsed.data.brandLocation.trim() || null;
       if (parsed.data.approvedFacts !== undefined)
         data.approvedFacts = parsed.data.approvedFacts.map((s) => s.trim()).filter(Boolean);
+      if (parsed.data.confirmedEvents !== undefined)
+        data.confirmedEvents = parsed.data.confirmedEvents as unknown as object;
       if (parsed.data.examplePosts !== undefined)
         data.examplePosts = parsed.data.examplePosts.map((s) => s.trim()).filter(Boolean);
 
       const workspace = await prisma.clientWorkspace.update({
-        where: { id: req.params.workspaceId },
+        where: { id: workspaceId },
         data,
       });
       return res.json({ workspace });

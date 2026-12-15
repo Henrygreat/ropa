@@ -88,6 +88,37 @@ enum MediaType {
   DOCUMENT
 }
 
+enum ContentPlanStatus {
+  DRAFT
+  APPROVED
+  IN_PRODUCTION
+  COMPLETED
+}
+
+enum PlanEntryStatus {
+  PROPOSED
+  APPROVED
+  GENERATING
+  READY_FOR_REVIEW
+  SENT_TO_CALENDAR
+  FAILED
+  REMOVED
+}
+
+enum ProductionJobStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  PARTIAL_FAILURE
+  FAILED
+}
+
+enum ProductionItemType {
+  COPY
+  GRAPHIC
+  BOTH
+}
+
 model User {
   id           String     @id @default(cuid())
   email        String     @unique
@@ -126,10 +157,15 @@ model ClientWorkspace {
   industry               String
   website                String?
   timezone               String      @default("Europe/London")
+  spellingLocale         String      @default("en-GB")
+  logoAssetId            String?
+  brandPrimaryColor      String      @default("#EE4216")
+  brandSecondaryColor    String      @default("#F5C518")
   brandTone              String?
   brandAudience          String?
   brandLocation          String?
   approvedFacts          String[]    @default([])
+  confirmedEvents        Json        @default("[]")
   examplePosts           String[]    @default([])
   tier                   ServiceTier @default(TIER_400)
   monthlyPostAllowance   Int         @default(12)
@@ -148,8 +184,11 @@ model ClientWorkspace {
   publishJobs  PublishJob[]
   comments     VariantComment[]
   interactions InboxInteraction[]
-  oauthStates  OAuthState[]
-  oauthPending OAuthPendingSelection[]
+  oauthStates     OAuthState[]
+  oauthPending    OAuthPendingSelection[]
+  contentPlans    MonthlyContentPlan[]
+  planEntries     MonthlyPlanEntry[]
+  productionJobs  StudioProductionJob[]
 }
 
 model WorkspaceMembership {
@@ -451,5 +490,102 @@ model InboxInteraction {
   workspace ClientWorkspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   account   ConnectedAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
 
+  @@index([workspaceId, status])
+}
+
+model MonthlyContentPlan {
+  id                    String            @id @default(cuid())
+  workspaceId           String
+  monthKey              String
+  daysInMonth           Int
+  postsPerDay           Int               @default(2)
+  plannedPostCount      Int
+  timezone              String            @default("Europe/London")
+  campaignGoals         String[]          @default([])
+  briefSummary          String?
+  destinationAccountIds String[]          @default([])
+  channelOverrides      Json              @default("{}")
+  status                ContentPlanStatus @default(DRAFT)
+  createdByUserId       String?
+  createdAt             DateTime          @default(now())
+  updatedAt             DateTime          @updatedAt
+
+  workspace      ClientWorkspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  entries        MonthlyPlanEntry[]
+  productionJobs StudioProductionJob[]
+
+  @@index([workspaceId, monthKey])
+}
+
+model MonthlyPlanEntry {
+  id                String          @id @default(cuid())
+  planId            String
+  workspaceId       String
+  dayNumber         Int
+  weekNumber        Int
+  slotIndex         Int
+  scheduledFor      DateTime
+  accountId         String
+  platformId        PlatformId
+  formatId          String
+  objective         String
+  theme             String
+  topic             String
+  messageBrief      String
+  callToAction      String
+  requiredMediaKind String
+  missingFacts      String[]        @default([])
+  missingAssets     String[]        @default([])
+  status            PlanEntryStatus @default(PROPOSED)
+  approvedByUserId  String?
+  approvedAt        DateTime?
+  copyStatus        String          @default("pending")
+  graphicStatus     String          @default("pending")
+  copyError         String?
+  graphicError      String?
+  generatedHook     String?
+  generatedCaption  String?
+  generatedCta      String?
+  generatedHashtags String[]        @default([])
+  factSources       String[]        @default([])
+  copyUserEdited    Boolean         @default(false)
+  graphicSpec       Json?
+  renderedAssetId   String?
+  linkedVariantId   String?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  plan      MonthlyContentPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+  workspace ClientWorkspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([planId, dayNumber, slotIndex])
+  @@index([workspaceId, status])
+}
+
+model StudioProductionJob {
+  id               String              @id @default(cuid())
+  planId           String
+  workspaceId      String
+  scopeLabel       String
+  entryIds         String[]            @default([])
+  itemType         ProductionItemType  @default(BOTH)
+  status           ProductionJobStatus @default(QUEUED)
+  totalItems       Int                 @default(0)
+  completedItems   Int                 @default(0)
+  failedItems      Int                 @default(0)
+  estimatedTokens  Int                 @default(0)
+  estimatedCostUsd Float               @default(0)
+  providerLabel    String              @default("local-deterministic")
+  errorSummary     String?
+  createdByUserId  String?
+  startedAt        DateTime?
+  completedAt      DateTime?
+  createdAt        DateTime            @default(now())
+  updatedAt        DateTime            @updatedAt
+
+  plan      MonthlyContentPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+  workspace ClientWorkspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([planId, createdAt])
   @@index([workspaceId, status])
 }

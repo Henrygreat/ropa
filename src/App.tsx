@@ -9,6 +9,7 @@ import {
   Plug,
   Settings,
   ShieldCheck,
+  Wand2,
 } from 'lucide-react';
 import {
   apiRequest,
@@ -21,6 +22,7 @@ import { AuthGate } from './components/AuthGate';
 import { CalendarAndQueue } from './components/CalendarAndQueue';
 import { ChannelCatalogView } from './components/ChannelCatalogView';
 import { ContentBankAndTiers } from './components/ContentBankAndTiers';
+import { ContentStudioView } from './components/ContentStudioView';
 import { LegalPage } from './components/LegalPage';
 import { MultiChannelComposer } from './components/MultiChannelComposer';
 import { OAuthConfirmModal } from './components/OAuthConfirmModal';
@@ -30,6 +32,7 @@ import { SegmentedTickMeter } from './components/TelemetryWidgets';
 
 type NavTab =
   | 'overview'
+  | 'studio'
   | 'composer'
   | 'calendar'
   | 'channels'
@@ -80,7 +83,7 @@ export function App() {
     const oauthErr = params.get('oauthError');
     const oauthSelection = params.get('oauthSelection');
     const wsFromCallback = params.get('workspaceId');
-    if (tab && ['overview', 'composer', 'calendar', 'channels', 'content', 'analytics', 'settings'].includes(tab)) {
+    if (tab && ['overview', 'studio', 'composer', 'calendar', 'channels', 'content', 'analytics', 'settings'].includes(tab)) {
       setActiveTab(tab as NavTab);
     }
     if (wsFromCallback) {
@@ -191,6 +194,7 @@ export function App() {
     badge?: number;
   }[] = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+    { id: 'studio', label: 'Content Studio', icon: Wand2 },
     { id: 'composer', label: 'Composer', icon: Layers },
     {
       id: 'calendar',
@@ -351,6 +355,15 @@ export function App() {
             {activeTab === 'overview' && (
               <OverviewDashboard
                 snapshot={snapshot}
+                onNavigate={(t) => setActiveTab(t as NavTab)}
+              />
+            )}
+
+            {activeTab === 'studio' && (
+              <ContentStudioView
+                snapshot={snapshot}
+                onRefreshSnapshot={refreshSnapshot}
+                onNotify={showToast}
                 onNavigate={(t) => setActiveTab(t as NavTab)}
               />
             )}

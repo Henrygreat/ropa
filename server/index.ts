@@ -9,6 +9,7 @@ import { attachSession } from './auth.js';
 import { authAndTeamRouter } from './routes/authAndTeam.js';
 import { workspacesAndContentRouter } from './routes/workspacesAndContent.js';
 import { channelsAndOAuthRouter } from './routes/channelsAndOAuth.js';
+import { studioRouter } from './routes/studio.js';
 
 export function createApp() {
   const app = express();
@@ -80,6 +81,7 @@ export function createApp() {
   app.use('/api', authAndTeamRouter);
   app.use('/api', workspacesAndContentRouter);
   app.use('/api', channelsAndOAuthRouter);
+  app.use('/api', studioRouter);
 
   // 4. Unknown /api/* MUST return JSON 404 — NEVER fall through to index.html
   app.use('/api', (_req, res) => {

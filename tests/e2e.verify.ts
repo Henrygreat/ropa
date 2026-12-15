@@ -16,7 +16,7 @@ process.env.COOKIE_SECURE = 'false';
 process.env.TOKEN_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 process.env.SESSION_SECRET = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
 process.env.UPLOAD_DIR = TEST_UPLOAD_DIR;
-process.env.DATABASE_URL = `postgresql://postgres:postgres@127.0.0.1:${PG_PORT}/rupa_test?schema=public&connection_limit=5`;
+process.env.DATABASE_URL = `postgresql://postgres:postgres@127.0.0.1:${PG_PORT}/rupa_test?schema=public&connection_limit=10`;
 
 class CookieJar {
   cookies = new Map<string, string>();
@@ -93,7 +93,7 @@ async function main() {
     user: 'postgres',
     password: 'postgres',
     port: PG_PORT,
-    persistent: false,
+    persistent: true,
     initdbFlags: ['-E', 'UTF8', '--no-locale'],
   });
 
@@ -1269,6 +1269,348 @@ async function main() {
       'Church hashtags generated (sparse=0), 0-asset IG fixed+persisted+approved, download did not publish, FB Scheduled (2026-12-20) + FB Published (actual publishedAt) + IG Awaiting Manual -> Mark as Published, WS2 isolated (0 LW posts)'
     );
 
+    // T9: Rupa Content Studio End-to-End (LoveWorld Telford 60/90 Cadence, Week 1 Production, Guardrails, Artwork Preservation, Cross-Workspace Isolation, Calendar & Dry-Run Publish)
+    const churchPhotoFd = new FormData();
+    churchPhotoFd.append('file', new Blob(['original-church-congregation-photo-bytes'], { type: 'image/png' }), 'church-congregation.png');
+    churchPhotoFd.append('title', 'LoveWorld Telford Sunday Worship Photo');
+    const churchPhotoUp = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/assets`, undefined, {
+      formData: churchPhotoFd,
+    });
+    assert.equal(churchPhotoUp.status, 201);
+    const churchPhotoId = churchPhotoUp.json.asset.id;
+
+    const churchLogoFd = new FormData();
+    churchLogoFd.append('file', new Blob(['loveworld-telford-logo-bytes'], { type: 'image/png' }), 'loveworld-logo.png');
+    churchLogoFd.append('title', 'LoveWorld Telford Official Logo');
+    const churchLogoUp = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/assets`, undefined, {
+      formData: churchLogoFd,
+    });
+    assert.equal(churchLogoUp.status, 201);
+    const churchLogoId = churchLogoUp.json.asset.id;
+
+    // Approve both brand assets in Content Bank
+    await reqJson(baseUrl, adminJar, 'PATCH', `/api/workspaces/${lwWs.id}/assets/${churchPhotoId}/approval`, {
+      approvedByEncif: true,
+    });
+    await reqJson(baseUrl, adminJar, 'PATCH', `/api/workspaces/${lwWs.id}/assets/${churchLogoId}/approval`, {
+      approvedByEncif: true,
+    });
+
+    // Save Brand Profile with UK spelling, logoAssetId, brand colours, and confirmed Easter event
+    const lwStudioBrand = await reqJson(baseUrl, adminJar, 'PATCH', `/api/workspaces/${lwWs.id}/brand-profile`, {
+      spellingLocale: 'en-GB',
+      logoAssetId: churchLogoId,
+      brandPrimaryColor: '#EE4216',
+      brandSecondaryColor: '#F5C518',
+      confirmedEvents: [
+        {
+          id: 'ev_easter_2027',
+          title: 'Easter Sunday Celebration Service',
+          dateIso: '2027-04-04',
+          timeLabel: '10:00 AM',
+          location: 'Telford Centre',
+        },
+      ],
+    });
+    assert.equal(lwStudioBrand.status, 200);
+    assert.equal(lwStudioBrand.json.workspace.logoAssetId, churchLogoId);
+    assert.equal(lwStudioBrand.json.workspace.spellingLocale, 'en-GB');
+
+    // 9A. Preview 30-day month (2027-04) at 2/day = 60, and at 3/day = 90
+    const preview60 = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/studio/plans/preview`, {
+      monthKey: '2027-04',
+      postsPerDay: 2,
+      destinationAccountIds: [lwFbTestAcc.id, lwIgAccId],
+    });
+    assert.equal(preview60.status, 200);
+    assert.equal(preview60.json.daysInMonth, 30);
+    assert.equal(preview60.json.plannedPostCount, 60);
+
+    const preview90 = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/studio/plans/preview`, {
+      monthKey: '2027-04',
+      postsPerDay: 3,
+      destinationAccountIds: [lwFbTestAcc.id, lwIgAccId],
+    });
+    assert.equal(preview90.status, 200);
+    assert.equal(preview90.json.daysInMonth, 30);
+    assert.equal(preview90.json.plannedPostCount, 90);
+
+    // 9B. Create the 30-day 2/day plan -> exactly 60 entries
+    const createPlan = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/studio/plans`, {
+      monthKey: '2027-04',
+      postsPerDay: 2,
+      destinationAccountIds: [lwFbTestAcc.id, lwIgAccId],
+      campaignGoals: ['Sunday service attendance', 'Community outreach'],
+      briefSummary: 'Invite Telford families to Sunday worship, Easter celebration, and midweek fellowship.',
+    });
+    assert.equal(createPlan.status, 201);
+    const studioPlan = createPlan.json.plan;
+    assert.equal(studioPlan.daysInMonth, 30);
+    assert.equal(studioPlan.plannedPostCount, 60);
+    assert.equal(studioPlan.entries.length, 60);
+    assert.ok(
+      studioPlan.entries.some((e: any) => e.dayNumber === 4 && e.topic.includes('Easter Sunday Celebration Service')),
+      'Confirmed Easter Sunday event should be injected on Day 4 (2027-04-04)'
+    );
+
+    // 9C. Batch-approve Week 1 only (14 entries) & estimate usage before producing Week 1
+    const approveW1 = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${lwWs.id}/studio/plans/${studioPlan.id}/approve-week`,
+      { weekNumber: 1 }
+    );
+    assert.equal(approveW1.status, 200);
+    assert.equal(approveW1.json.approvedCount, 14);
+
+    const estW1 = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${lwWs.id}/studio/plans/${studioPlan.id}/estimate`,
+      { weekNumber: 1, itemType: 'BOTH' }
+    );
+    assert.equal(estW1.status, 200);
+    assert.equal(estW1.json.estimate.entryCount, 14);
+    assert.equal(estW1.json.estimate.estimatedCostUsd, 0);
+
+    // Produce ONLY Week 1 (no full-month rendering cost)
+    const prodW1 = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${lwWs.id}/studio/plans/${studioPlan.id}/produce`,
+      { weekNumber: 1, itemType: 'BOTH' }
+    );
+    assert.equal(prodW1.status, 201);
+    assert.equal(prodW1.json.job.totalItems, 14);
+    assert.equal(prodW1.json.job.completedItems, 14);
+    assert.equal(prodW1.json.job.failedItems, 0);
+
+    const plansAfterW1 = await reqJson(baseUrl, adminJar, 'GET', `/api/workspaces/${lwWs.id}/studio/plans`);
+    assert.equal(plansAfterW1.status, 200);
+    const refreshedPlan = plansAfterW1.json.plans.find((p: any) => p.id === studioPlan.id);
+    const week1Entries = refreshedPlan.entries.filter((e: any) => e.weekNumber === 1);
+    const week2Entries = refreshedPlan.entries.filter((e: any) => e.weekNumber === 2);
+    assert.equal(week1Entries.length, 14);
+    assert.ok(week1Entries.every((e: any) => e.copyStatus === 'ready' && e.graphicStatus === 'ready'));
+    assert.ok(week2Entries.every((e: any) => e.copyStatus === 'pending' && e.graphicStatus === 'pending'));
+
+    // 9D. Verify church captions/hashtags relevance, NO carousel/"swipe through" copy on single-image invitations, and photo/logo preservation
+    const singleVisualW1 = week1Entries.filter((e: any) =>
+      ['single_image', 'event_flyer', 'quote_card'].includes(e.requiredMediaKind)
+    );
+    assert.ok(singleVisualW1.length > 0, 'Expected single-image/flyer entries in Week 1');
+    for (const entry of singleVisualW1) {
+      const fullCopy = `${entry.generatedHook || ''} ${entry.generatedCaption || ''}`.toLowerCase();
+      assert.ok(!fullCopy.includes('swipe through'), `Single-image entry must not say swipe through: ${fullCopy}`);
+      assert.ok(!fullCopy.includes('swipe left'), `Single-image entry must not say swipe left: ${fullCopy}`);
+      assert.ok(!fullCopy.includes('carousel'), `Single-image entry must not mention carousel: ${fullCopy}`);
+      assert.ok(
+        entry.generatedHashtags.includes('#LoveWorldTelford'),
+        `Expected #LoveWorldTelford hashtag on church entry, got ${entry.generatedHashtags}`
+      );
+      assert.equal(entry.graphicSpec.logoLayer.assetId, churchLogoId);
+      assert.equal(entry.graphicSpec.photoLayer.preserveOriginalIdentity, true);
+    }
+
+    // 9E. Human copy edit preservation across single-field regenerate & retry; artwork edit preserves original photo & logo
+    const targetEntry = singleVisualW1[0];
+    const customHumanCaption = 'Custom pastor-approved Sunday invitation for LoveWorld Telford at 10:00 AM.';
+    const editedCopy = await reqJson(
+      baseUrl,
+      adminJar,
+      'PATCH',
+      `/api/workspaces/${lwWs.id}/studio/entries/${targetEntry.id}`,
+      { generatedCaption: customHumanCaption }
+    );
+    assert.equal(editedCopy.status, 200);
+    assert.equal(editedCopy.json.entry.copyUserEdited, true);
+
+    const regenHook = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${lwWs.id}/studio/entries/${targetEntry.id}/regenerate`,
+      { field: 'hook', variantSeed: 2 }
+    );
+    assert.equal(regenHook.status, 200);
+    assert.equal(regenHook.json.entry.generatedCaption, customHumanCaption);
+
+    const retryCopy = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${lwWs.id}/studio/entries/${targetEntry.id}/retry`,
+      { itemType: 'COPY' }
+    );
+    assert.equal(retryCopy.status, 200);
+    assert.equal(retryCopy.json.entry.generatedCaption, customHumanCaption);
+
+    // Edit graphic headline & focal crop while preserving original photo & workspace logo
+    const editedSpec = {
+      ...targetEntry.graphicSpec,
+      textLayers: {
+        ...targetEntry.graphicSpec.textLayers,
+        headline: 'Join Us This Sunday · 10:00 AM',
+      },
+      photoLayer: {
+        ...targetEntry.graphicSpec.photoLayer,
+        assetId: churchPhotoId,
+        cropX: 48,
+        cropY: 42,
+        zoom: 1.08,
+      },
+      logoLayer: {
+        ...targetEntry.graphicSpec.logoLayer,
+        assetId: churchLogoId,
+      },
+    };
+    const editedGraphic = await reqJson(
+      baseUrl,
+      adminJar,
+      'PATCH',
+      `/api/workspaces/${lwWs.id}/studio/entries/${targetEntry.id}`,
+      { graphicSpec: editedSpec }
+    );
+    assert.equal(editedGraphic.status, 200);
+    assert.equal(editedGraphic.json.entry.graphicSpec.textLayers.headline, 'Join Us This Sunday · 10:00 AM');
+    assert.equal(editedGraphic.json.entry.graphicSpec.photoLayer.assetId, churchPhotoId);
+    assert.equal(editedGraphic.json.entry.graphicSpec.logoLayer.assetId, churchLogoId);
+    assert.equal(editedGraphic.json.entry.graphicSpec.photoLayer.preserveOriginalIdentity, true);
+
+    // 9F. Second workspace (Kestrel Private Client) strict cross-client isolation for logos, photos, plans & facts
+    const crossLogoAttempt = await reqJson(baseUrl, adminJar, 'PATCH', `/api/workspaces/${ws2Id}/brand-profile`, {
+      logoAssetId: churchLogoId,
+    });
+    assert.equal(crossLogoAttempt.status, 403);
+
+    const ws2PlansBefore = await reqJson(baseUrl, adminJar, 'GET', `/api/workspaces/${ws2Id}/studio/plans`);
+    assert.equal(ws2PlansBefore.status, 200);
+    assert.equal(ws2PlansBefore.json.plans.length, 0);
+
+    // Create a manual retail account in ws2, plan a month, verify cross-workspace asset injection is 403 & copy has zero church facts
+    await reqJson(baseUrl, adminJar, 'PATCH', `/api/workspaces/${ws2Id}/brand-profile`, {
+      industry: 'Boutique Retail & Lifestyle',
+      brandLocation: 'Manchester, UK',
+      approvedFacts: ['New spring linen collection in store Monday–Saturday 9am–6pm'],
+    });
+    const ws2AccRes = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${ws2Id}/accounts/manual`, {
+      platformId: 'INSTAGRAM',
+      displayName: 'Kestrel Retail Instagram (Test)',
+      handle: '@kestrel.retail.test',
+      accountType: 'Manual Destination',
+    });
+    assert.equal(ws2AccRes.status, 201);
+    const ws2PlanRes = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${ws2Id}/studio/plans`, {
+      monthKey: '2027-04',
+      postsPerDay: 2,
+      destinationAccountIds: [ws2AccRes.json.account.id],
+      campaignGoals: ['Spring collection launch'],
+    });
+    assert.equal(ws2PlanRes.status, 201);
+    const ws2Entry0 = ws2PlanRes.json.plan.entries[0];
+
+    const crossGraphicAttempt = await reqJson(
+      baseUrl,
+      adminJar,
+      'PATCH',
+      `/api/workspaces/${ws2Id}/studio/entries/${ws2Entry0.id}`,
+      {
+        graphicSpec: {
+          ...editedSpec,
+          photoLayer: { ...editedSpec.photoLayer, assetId: churchPhotoId },
+        },
+      }
+    );
+    assert.equal(crossGraphicAttempt.status, 403);
+
+    await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${ws2Id}/studio/plans/${ws2PlanRes.json.plan.id}/approve-week`,
+      { weekNumber: 1 }
+    );
+    const ws2Prod = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${ws2Id}/studio/plans/${ws2PlanRes.json.plan.id}/produce`,
+      { weekNumber: 1, itemType: 'COPY' }
+    );
+    assert.equal(ws2Prod.status, 201);
+    const ws2PlansAfter = await reqJson(baseUrl, adminJar, 'GET', `/api/workspaces/${ws2Id}/studio/plans`);
+    const ws2TextBlob = JSON.stringify(ws2PlansAfter.json.plans).toLowerCase();
+    assert.ok(!ws2TextBlob.includes('loveworld'), 'WS2 studio plan must never contain WS1 church name');
+    assert.ok(!ws2TextBlob.includes('telford'), 'WS2 studio plan must never contain WS1 location');
+    assert.ok(!ws2TextBlob.includes('sundayservice'), 'WS2 studio plan must never contain WS1 church hashtags');
+
+    // 9G. Send approved Week 1 Facebook post to Calendar & Queue (exact slot & account, deduplicated on retry) + dry-run publish via worker
+    const lwFbStudioEntry = week1Entries.find((e: any) => e.accountId === lwFbTestAcc.id);
+    assert.ok(lwFbStudioEntry, 'Expected Week 1 Facebook entry for LoveWorld Telford');
+
+    const sentCal1 = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${lwWs.id}/studio/entries/${lwFbStudioEntry.id}/send-to-calendar`
+    );
+    assert.equal(sentCal1.status, 201);
+    assert.equal(sentCal1.json.deduplicated, false);
+    assert.equal(sentCal1.json.variant.accountId, lwFbTestAcc.id);
+    assert.equal(sentCal1.json.variant.scheduledFor, lwFbStudioEntry.scheduledFor);
+
+    // Second send-to-calendar updates in place without creating a duplicate
+    const sentCal2 = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${lwWs.id}/studio/entries/${lwFbStudioEntry.id}/send-to-calendar`
+    );
+    assert.equal(sentCal2.status, 201);
+    assert.equal(sentCal2.json.deduplicated, true);
+    assert.equal(sentCal2.json.variant.id, sentCal1.json.variant.id);
+
+    // Approve & queue on test Facebook destination with dry-run worker confirmation
+    const studioCalApprove = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${lwWs.id}/variants/${sentCal1.json.variant.id}/approve`
+    );
+    assert.equal(studioCalApprove.status, 200);
+    const studioCalQueue = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${lwWs.id}/variants/${sentCal1.json.variant.id}/queue`,
+      { scheduledFor: new Date(Date.now() - 60_000).toISOString() }
+    );
+    assert.equal(studioCalQueue.status, 201);
+
+    await runSinglePollCycle(prisma, 'test-worker-studio-dryrun', async () => ({
+      kind: 'succeeded',
+      externalPostId: 'fb_studio_dryrun_2027',
+      externalPostUrl: 'https://www.facebook.com/loveworldtelford.test/posts/studio_dryrun_2027',
+    }));
+
+    const studioPublishedVariant = await prisma.channelVariant.findUnique({
+      where: { id: sentCal1.json.variant.id },
+    });
+    assert.equal(studioPublishedVariant?.status, 'PUBLISHED_AUTO');
+    assert.ok(studioPublishedVariant?.publishedAt, 'Dry-run published studio post must record publishedAt');
+    assert.equal(
+      studioPublishedVariant?.externalPostUrl,
+      'https://www.facebook.com/loveworldtelford.test/posts/studio_dryrun_2027'
+    );
+
+    pass(
+      'Rupa Content Studio E2E (60/90 Cadence, Week 1 Production, Copy Guardrails, Artwork Preservation, Cross-Client Isolation & Dry-Run Publish)',
+      '2027-04 2/day=60 & 3/day=90 verified, Week 1 (14/14) produced while Week 2 stayed pending, zero swipe/carousel copy on single-image invites, human copy & original photo+logo preserved, WS2 cross-asset=403 & zero fact leakage, Calendar slot deduplicated & dry-run published'
+    );
+
     console.log('\nALL E2E PRODUCTION VERIFICATION CHECKS PASSED:', results.length);
   } finally {
     if (server) {
@@ -1279,7 +1621,11 @@ async function main() {
     }
     const { prisma } = await import('../server/prisma.js');
     await prisma.$disconnect();
-    await pg.stop();
+    try {
+      await pg.stop();
+    } catch {
+      // ignore Windows embedded-postgres stop cleanup delay
+    }
     try {
       fs.rmSync(TEST_DB_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     } catch {

@@ -10,17 +10,31 @@ export interface EffectivePermissions {
   capabilities: Record<string, boolean>;
 }
 
+export interface ConfirmedWorkspaceEvent {
+  id: string;
+  title: string;
+  dateIso: string;
+  timeLabel?: string;
+  location?: string;
+  notes?: string;
+}
+
 export interface ApiWorkspaceSummary {
   id: string;
   name: string;
   industry: string;
   website: string | null;
   timezone: string;
+  spellingLocale: string;
+  logoAssetId: string | null;
+  brandPrimaryColor: string;
+  brandSecondaryColor: string;
   brandTone: string | null;
   brandAudience: string | null;
   brandLocation: string | null;
   approvedFacts: string[];
   examplePosts: string[];
+  confirmedEvents: ConfirmedWorkspaceEvent[];
   tier: 'TIER_400' | 'TIER_550';
   monthlyPostAllowance: number;
   encifApprovalMandatory: boolean;

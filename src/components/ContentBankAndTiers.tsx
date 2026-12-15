@@ -46,25 +46,49 @@ export const ContentBankAndTiers: React.FC<ContentBankAndTiersProps> = ({
   // Workspace Brand Profile & Time Zone form state
   const [bpIndustry, setBpIndustry] = useState(workspace.industry || '');
   const [bpTimezone, setBpTimezone] = useState(workspace.timezone || 'Europe/London');
+  const [bpSpellingLocale, setBpSpellingLocale] = useState(workspace.spellingLocale || 'en-GB');
+  const [bpLogoAssetId, setBpLogoAssetId] = useState(workspace.logoAssetId || '');
+  const [bpPrimaryColor, setBpPrimaryColor] = useState(workspace.brandPrimaryColor || '#EE4216');
+  const [bpSecondaryColor, setBpSecondaryColor] = useState(workspace.brandSecondaryColor || '#F5C518');
   const [bpTone, setBpTone] = useState(workspace.brandTone || '');
   const [bpAudience, setBpAudience] = useState(workspace.brandAudience || '');
   const [bpLocation, setBpLocation] = useState(workspace.brandLocation || '');
   const [bpFacts, setBpFacts] = useState((workspace.approvedFacts || []).join('\n'));
   const [bpExamples, setBpExamples] = useState((workspace.examplePosts || []).join('\n---\n'));
+  const [bpEventsText, setBpEventsText] = useState(
+    (workspace.confirmedEvents || [])
+      .map((ev) => [ev.dateIso, ev.title, ev.timeLabel || '', ev.location || ''].join(' | '))
+      .join('\n')
+  );
   const [savingBrand, setSavingBrand] = useState(false);
+
+  const imageAssets = assets.filter((a) => a.mediaType === 'IMAGE');
 
   useEffect(() => {
     setBpIndustry(workspace.industry || '');
     setBpTimezone(workspace.timezone || 'Europe/London');
+    setBpSpellingLocale(workspace.spellingLocale || 'en-GB');
+    setBpLogoAssetId(workspace.logoAssetId || '');
+    setBpPrimaryColor(workspace.brandPrimaryColor || '#EE4216');
+    setBpSecondaryColor(workspace.brandSecondaryColor || '#F5C518');
     setBpTone(workspace.brandTone || '');
     setBpAudience(workspace.brandAudience || '');
     setBpLocation(workspace.brandLocation || '');
     setBpFacts((workspace.approvedFacts || []).join('\n'));
     setBpExamples((workspace.examplePosts || []).join('\n---\n'));
+    setBpEventsText(
+      (workspace.confirmedEvents || [])
+        .map((ev) => [ev.dateIso, ev.title, ev.timeLabel || '', ev.location || ''].join(' | '))
+        .join('\n')
+    );
   }, [
     workspace.id,
     workspace.industry,
     workspace.timezone,
+    workspace.spellingLocale,
+    workspace.logoAssetId,
+    workspace.brandPrimaryColor,
+    workspace.brandSecondaryColor,
     workspace.brandTone,
     workspace.brandAudience,
     workspace.brandLocation,
@@ -74,11 +98,31 @@ export const ContentBankAndTiers: React.FC<ContentBankAndTiersProps> = ({
     e.preventDefault();
     setSavingBrand(true);
     try {
+      const confirmedEvents = bpEventsText
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line, idx) => {
+          const parts = line.split('|').map((p) => p.trim());
+          return {
+            id: `ev_${idx + 1}`,
+            dateIso: parts[0] || '',
+            title: parts[1] || '',
+            timeLabel: parts[2] || undefined,
+            location: parts[3] || undefined,
+          };
+        })
+        .filter((ev) => /^\d{4}-\d{2}-\d{2}$/.test(ev.dateIso) && ev.title.length > 0);
+
       await apiRequest(`/api/workspaces/${workspace.id}/brand-profile`, {
         method: 'PATCH',
         body: JSON.stringify({
           industry: bpIndustry.trim() || workspace.industry,
           timezone: bpTimezone.trim() || 'Europe/London',
+          spellingLocale: bpSpellingLocale,
+          logoAssetId: bpLogoAssetId || null,
+          brandPrimaryColor: bpPrimaryColor,
+          brandSecondaryColor: bpSecondaryColor,
           brandTone: bpTone.trim(),
           brandAudience: bpAudience.trim(),
           brandLocation: bpLocation.trim(),
@@ -90,9 +134,10 @@ export const ContentBankAndTiers: React.FC<ContentBankAndTiersProps> = ({
             .split(/\n---\n/)
             .map((s) => s.trim())
             .filter(Boolean),
+          confirmedEvents,
         }),
       });
-      onNotify(`Saved Brand Profile & Time Zone (${bpTimezone}) for ${workspace.name}.`);
+      onNotify(`Saved Brand Profile, Logo & Time Zone (${bpTimezone}) for ${workspace.name}.`);
       await onRefreshAll();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to save brand profile.');
@@ -388,6 +433,71 @@ export const ContentBankAndTiers: React.FC<ContentBankAndTiersProps> = ({
           </div>
         </div>
 
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-3.5">
+          <div>
+            <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+              Spelling Preference
+            </label>
+            <select
+              disabled={!canEditBrandProfile}
+              value={bpSpellingLocale}
+              onChange={(e) => setBpSpellingLocale(e.target.value)}
+              className="w-full rounded-xl bg-[#17171D] border border-[#282834] px-3 py-2 text-xs font-semibold text-white disabled:opacity-60"
+            >
+              <option value="en-GB">UK English (en-GB)</option>
+              <option value="en-US">US English (en-US)</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+              Workspace Logo (for Graphics Studio)
+            </label>
+            <select
+              disabled={!canEditBrandProfile}
+              value={bpLogoAssetId}
+              onChange={(e) => setBpLogoAssetId(e.target.value)}
+              className="w-full rounded-xl bg-[#17171D] border border-[#282834] px-3 py-2 text-xs text-white disabled:opacity-60"
+            >
+              <option value="">No logo selected (flags Graphics preflight)</option>
+              {imageAssets.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.title} ({a.fileName})
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+              Primary Brand Colour
+            </label>
+            <div className="flex items-center gap-2 rounded-xl bg-[#17171D] border border-[#282834] px-2.5 py-1.5">
+              <input
+                type="color"
+                disabled={!canEditBrandProfile}
+                value={bpPrimaryColor}
+                onChange={(e) => setBpPrimaryColor(e.target.value)}
+                className="w-7 h-6 rounded bg-transparent border-0"
+              />
+              <span className="text-xs font-mono text-zinc-200">{bpPrimaryColor}</span>
+            </div>
+          </div>
+          <div>
+            <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+              Secondary Accent Colour
+            </label>
+            <div className="flex items-center gap-2 rounded-xl bg-[#17171D] border border-[#282834] px-2.5 py-1.5">
+              <input
+                type="color"
+                disabled={!canEditBrandProfile}
+                value={bpSecondaryColor}
+                onChange={(e) => setBpSecondaryColor(e.target.value)}
+                className="w-7 h-6 rounded bg-transparent border-0"
+              />
+              <span className="text-xs font-mono text-zinc-200">{bpSecondaryColor}</span>
+            </div>
+          </div>
+        </div>
+
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
           <div>
             <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
@@ -404,17 +514,31 @@ export const ContentBankAndTiers: React.FC<ContentBankAndTiersProps> = ({
           </div>
           <div>
             <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
-              Example Posts (separate multiple examples with --- on a new line)
+              Confirmed Event Dates (1 per line: YYYY-MM-DD | Title | Time | Location)
             </label>
             <textarea
               disabled={!canEditBrandProfile}
               rows={4}
-              value={bpExamples}
-              onChange={(e) => setBpExamples(e.target.value)}
-              placeholder="Paste 1–2 past captions that reflect your preferred style..."
+              value={bpEventsText}
+              onChange={(e) => setBpEventsText(e.target.value)}
+              placeholder="2027-04-04 | Easter Sunday Celebration | 10:00 AM | Telford Centre&#10;2027-04-18 | Community Prayer Evening | 6:30 PM | Main Sanctuary"
               className="w-full rounded-xl bg-[#17171D] border border-[#282834] px-3 py-2 text-xs text-zinc-200 disabled:opacity-60"
             />
           </div>
+        </div>
+
+        <div>
+          <label className="block text-[11px] font-bold uppercase text-zinc-400 mb-1">
+            Example Posts (separate multiple examples with --- on a new line)
+          </label>
+          <textarea
+            disabled={!canEditBrandProfile}
+            rows={3}
+            value={bpExamples}
+            onChange={(e) => setBpExamples(e.target.value)}
+            placeholder="Paste 1–2 past captions that reflect your preferred style..."
+            className="w-full rounded-xl bg-[#17171D] border border-[#282834] px-3 py-2 text-xs text-zinc-200 disabled:opacity-60"
+          />
         </div>
       </form>
 

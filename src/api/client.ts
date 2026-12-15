@@ -1,0 +1,304 @@
+export type SystemRole = 'ENCIF_ADMIN' | 'STANDARD';
+export type WorkspaceRole = 'ENCIF_ADMIN' | 'ACCOUNT_MANAGER' | 'CLIENT_REVIEWER';
+export type ConnectionState = 'DEMO' | 'DISCONNECTED' | 'CONNECTED' | 'MANUAL_ONLY';
+
+export interface EffectivePermissions {
+  role: WorkspaceRole;
+  isSystemAdmin: boolean;
+  canFinalApprove: boolean;
+  canPublish: boolean;
+  capabilities: Record<string, boolean>;
+}
+
+export interface ApiWorkspaceSummary {
+  id: string;
+  name: string;
+  industry: string;
+  website: string | null;
+  tier: 'TIER_400' | 'TIER_550';
+  monthlyPostAllowance: number;
+  encifApprovalMandatory: boolean;
+  encifApprovalLead: string;
+  isDemo: boolean;
+  permissions: EffectivePermissions;
+}
+
+export interface AuthMeResponse {
+  authenticated: boolean;
+  appEnv: string;
+  demoMode: boolean;
+  csrfToken?: string;
+  user?: {
+    id: string;
+    email: string;
+    name: string;
+    systemRole: SystemRole;
+  };
+  workspaces?: ApiWorkspaceSummary[];
+}
+
+export interface ApiAccount {
+  id: string;
+  workspaceId: string;
+  platformId: string;
+  displayName: string;
+  handle: string;
+  accountType: string;
+  connected: boolean;
+  verifiedLiveApi: boolean;
+  publishingMode: string;
+  connectionState: ConnectionState;
+  externalAccountId: string | null;
+  autoPublishEnabled: boolean;
+  isTestAccount: boolean;
+  grantedScopes: string[];
+  blockerReason: string | null;
+  tokenExpiresAt: string | null;
+  lastVerifiedAt: string | null;
+  eligibility: {
+    eligibleForAutoPublish: boolean;
+    statusLabel: string;
+    reasons: string[];
+  };
+}
+
+export interface ApiChannelStatus {
+  platformId: string;
+  slug: string;
+  name: string;
+  supportsOAuthFlow: boolean;
+  requiresPkce: boolean;
+  configured: boolean;
+  missingEnvVars: string[];
+  callbackUrl: string;
+  blockerReason: string | null;
+  requiredReadScopes: string[];
+  requiredPublishScopes: string[];
+  officialDocsUrl: string;
+  accountRequirementNote: string;
+  accounts: ApiAccount[];
+}
+
+export interface ApiAsset {
+  id: string;
+  workspaceId: string;
+  title: string;
+  mediaType: 'IMAGE' | 'VIDEO' | 'CAROUSEL' | 'AUDIO' | 'DOCUMENT';
+  aspectRatio: string;
+  resolution: string;
+  durationSec: number | null;
+  hasLicensedAudio: boolean;
+  fileName: string;
+  mimeType: string | null;
+  sizeBytes: number | null;
+  approvedByEncif: boolean;
+  approvedAt: string | null;
+  tags: string[];
+  notes: string | null;
+  downloadUrl: string;
+  createdAt: string;
+}
+
+export interface ApiVariantComment {
+  id: string;
+  variantId: string;
+  kind: 'COMMENT' | 'CHANGE_REQUEST' | 'APPROVAL_AUDIT';
+  body: string;
+  createdAt: string;
+  author: {
+    id: string;
+    name: string;
+    email: string;
+    systemRole: SystemRole;
+  };
+}
+
+export interface ApiPublishJob {
+  id: string;
+  variantId: string;
+  workspaceId: string;
+  accountId: string;
+  platformId: string;
+  expectedContentVersion: number;
+  idempotencyKey: string;
+  status:
+    | 'QUEUED'
+    | 'CLAIMED'
+    | 'RETRY_SCHEDULED'
+    | 'SUCCEEDED'
+    | 'NEEDS_RECONCILIATION'
+    | 'CANCELLED'
+    | 'FAILED';
+  scheduledFor: string;
+  nextAttemptAt: string;
+  attempts: number;
+  maxAttempts: number;
+  lastErrorCode: string | null;
+  lastErrorMessage: string | null;
+  uncertainOutcome: boolean;
+  externalPostId: string | null;
+  externalPostUrl: string | null;
+  completedAt: string | null;
+  createdAt: string;
+}
+
+export interface ApiVariant {
+  id: string;
+  campaignId: string;
+  workspaceId: string;
+  accountId: string;
+  platformId: string;
+  formatId: string;
+  headline: string | null;
+  caption: string;
+  hashtags: string[];
+  ctaText: string | null;
+  targetUrl: string | null;
+  assetIds: string[];
+  scheduledFor: string;
+  status: string;
+  contentVersion: number;
+  approvedVersion: number | null;
+  encifApproved: boolean;
+  encifApprovedBy: string | null;
+  encifApprovedAt: string | null;
+  changeRequestedNote: string | null;
+  productionFlags: Array<{
+    id?: string;
+    code: string;
+    label: string;
+    detail: string;
+    severity: 'blocker' | 'warning';
+    resolved: boolean;
+  }>;
+  idempotencyKey: string;
+  externalPostId: string | null;
+  externalPostUrl: string | null;
+  manualReminderAt: string | null;
+  manualNote: string | null;
+  liveManualUrl: string | null;
+  metrics: Array<{
+    id: string;
+    reach: number;
+    engagement: number;
+    clicks: number;
+    trackedEnquiries: number;
+    metricSource: string;
+    enquirySource: string;
+    syncedAt: string;
+  }>;
+  comments: ApiVariantComment[];
+  publishJobs: ApiPublishJob[];
+}
+
+export interface ApiCampaign {
+  id: string;
+  workspaceId: string;
+  title: string;
+  objective: string;
+  coreIdea: string;
+  targetAudience: string;
+  keyTakeaways: string[];
+  callToAction: string;
+  landingUrl: string | null;
+  utmCampaign: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface ApiInboxInteraction {
+  id: string;
+  workspaceId: string;
+  accountId: string;
+  platformId: string;
+  kind: string;
+  authorName: string;
+  authorHandle: string;
+  message: string;
+  status: string;
+  replyText: string | null;
+  repliedAt: string | null;
+  sourceLabel: string;
+  canReplyViaApi: boolean;
+  nativeUrl: string;
+  receivedAt: string;
+}
+
+export interface WorkspaceSnapshot {
+  workspace: ApiWorkspaceSummary;
+  permissions: EffectivePermissions;
+  accounts: ApiAccount[];
+  assets: ApiAsset[];
+  campaigns: ApiCampaign[];
+  variants: ApiVariant[];
+  publishJobs: ApiPublishJob[];
+  interactions: ApiInboxInteraction[];
+  workerHeartbeats: Array<{
+    workerId: string;
+    status: string;
+    lastPollAt: string;
+    lastSuccessAt: string | null;
+    lastError: string | null;
+    jobsProcessed: number;
+  }>;
+  reportingStatus: {
+    mode: string;
+    liveMetricsSyncedCount: number;
+    note: string;
+  };
+  inboxStatus: {
+    liveSyncedCount: number;
+    note: string;
+  };
+}
+
+let cachedCsrfToken = '';
+
+export function setCsrfToken(token: string) {
+  cachedCsrfToken = token;
+}
+
+function readCsrfCookie(): string {
+  if (cachedCsrfToken) return cachedCsrfToken;
+  const match = document.cookie.match(/(?:^|;\s*)rupa_csrf=([^;]+)/);
+  return match ? decodeURIComponent(match[1]) : '';
+}
+
+export async function apiRequest<T>(
+  path: string,
+  options: RequestInit = {}
+): Promise<T> {
+  const headers = new Headers(options.headers || {});
+  const method = (options.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') {
+    const csrf = readCsrfCookie();
+    if (csrf) headers.set('X-CSRF-Token', csrf);
+    if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+  }
+
+  const res = await fetch(path, {
+    ...options,
+    headers,
+    credentials: 'include',
+  });
+
+  const text = await res.text();
+  let json: unknown = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = null;
+  }
+
+  if (!res.ok) {
+    const message =
+      json && typeof json === 'object' && 'error' in json && typeof (json as { error: unknown }).error === 'string'
+        ? (json as { error: string }).error
+        : `Request failed (${res.status})`;
+    throw new Error(message);
+  }
+
+  return json as T;
+}

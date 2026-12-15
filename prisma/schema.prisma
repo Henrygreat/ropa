@@ -12,6 +12,17 @@ enum ServiceTier {
   TIER_550
 }
 
+enum SystemRole {
+  ENCIF_ADMIN
+  STANDARD
+}
+
+enum WorkspaceRole {
+  ENCIF_ADMIN
+  ACCOUNT_MANAGER
+  CLIENT_REVIEWER
+}
+
 enum PlatformId {
   LINKEDIN
   INSTAGRAM
@@ -32,6 +43,13 @@ enum PublishingMode {
   CONNECTION_REQUIRED
 }
 
+enum ConnectionState {
+  DEMO
+  DISCONNECTED
+  CONNECTED
+  MANUAL_ONLY
+}
+
 enum VariantStatus {
   DRAFT
   NEEDS_PRODUCTION
@@ -45,6 +63,22 @@ enum VariantStatus {
   FAILED
 }
 
+enum PublishJobStatus {
+  QUEUED
+  CLAIMED
+  RETRY_SCHEDULED
+  SUCCEEDED
+  NEEDS_RECONCILIATION
+  CANCELLED
+  FAILED
+}
+
+enum VariantCommentKind {
+  COMMENT
+  CHANGE_REQUEST
+  APPROVAL_AUDIT
+}
+
 enum MediaType {
   IMAGE
   VIDEO
@@ -53,47 +87,150 @@ enum MediaType {
   DOCUMENT
 }
 
+model User {
+  id           String     @id @default(cuid())
+  email        String     @unique
+  name         String
+  passwordHash String
+  systemRole   SystemRole @default(STANDARD)
+  isActive     Boolean    @default(true)
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  sessions        Session[]
+  memberships     WorkspaceMembership[]
+  sentInvitations WorkspaceInvitation[] @relation("InvitedByUser")
+  oauthStates     OAuthState[]
+  comments        VariantComment[]
+}
+
+model Session {
+  id        String    @id @default(cuid())
+  tokenHash String    @unique
+  csrfToken String
+  userId    String
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+}
+
 model ClientWorkspace {
-  id                     String             @id @default(cuid())
+  id                     String      @id @default(cuid())
   name                   String
   industry               String
   website                String?
-  tier                   ServiceTier        @default(TIER_400)
-  monthlyPostAllowance   Int                @default(12)
-  encifApprovalMandatory Boolean            @default(true)
+  tier                   ServiceTier @default(TIER_400)
+  monthlyPostAllowance   Int         @default(12)
+  encifApprovalMandatory Boolean     @default(true)
   encifApprovalLead      String
-  createdAt              DateTime           @default(now())
-  updatedAt              DateTime           @updatedAt
+  isDemo                 Boolean     @default(false)
+  createdAt              DateTime    @default(now())
+  updatedAt              DateTime    @updatedAt
 
+  memberships  WorkspaceMembership[]
+  invitations  WorkspaceInvitation[]
   accounts     ConnectedAccount[]
   assets       ContentAsset[]
   campaigns    CampaignBrief[]
   variants     ChannelVariant[]
+  publishJobs  PublishJob[]
+  comments     VariantComment[]
   interactions InboxInteraction[]
+  oauthStates  OAuthState[]
+}
+
+model WorkspaceMembership {
+  id              String        @id @default(cuid())
+  workspaceId     String
+  userId          String
+  role            WorkspaceRole
+  canFinalApprove Boolean       @default(false)
+  canPublish      Boolean       @default(false)
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  workspace ClientWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user      User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, userId])
+  @@index([userId])
+}
+
+model WorkspaceInvitation {
+  id              String        @id @default(cuid())
+  workspaceId     String
+  email           String
+  role            WorkspaceRole
+  canFinalApprove Boolean       @default(false)
+  canPublish      Boolean       @default(false)
+  tokenHash       String        @unique
+  invitedByUserId String
+  expiresAt       DateTime
+  acceptedAt      DateTime?
+  revokedAt       DateTime?
+  createdAt       DateTime      @default(now())
+
+  workspace ClientWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  invitedBy User            @relation("InvitedByUser", fields: [invitedByUserId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, email])
 }
 
 model ConnectedAccount {
-  id                String         @id @default(cuid())
-  workspaceId       String
-  platformId        PlatformId
-  displayName       String
-  handle            String
-  accountType       String
-  connected         Boolean        @default(false)
-  verifiedLiveApi   Boolean        @default(false)
-  publishingMode    PublishingMode @default(CONNECTION_REQUIRED)
-  grantedScopes     String[]
-  encryptedTokenRef String?
-  tokenExpiresAt    DateTime?
-  lastCheckedAt     DateTime?
-  createdAt         DateTime       @default(now())
-  updatedAt         DateTime       @updatedAt
+  id                    String          @id @default(cuid())
+  workspaceId           String
+  platformId            PlatformId
+  displayName           String
+  handle                String
+  accountType           String
+  connected             Boolean         @default(false)
+  verifiedLiveApi       Boolean         @default(false)
+  publishingMode        PublishingMode  @default(CONNECTION_REQUIRED)
+  connectionState       ConnectionState @default(DISCONNECTED)
+  externalAccountId     String?
+  externalUsername      String?
+  autoPublishEnabled    Boolean         @default(false)
+  isTestAccount         Boolean         @default(false)
+  grantedScopes         String[]
+  encryptedTokenRef     String?
+  encryptedAccessToken  String?
+  encryptedRefreshToken String?
+  providerMetadata      Json            @default("{}")
+  blockerReason         String?
+  tokenExpiresAt        DateTime?
+  lastCheckedAt         DateTime?
+  lastVerifiedAt        DateTime?
+  createdAt             DateTime        @default(now())
+  updatedAt             DateTime        @updatedAt
 
   workspace    ClientWorkspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   variants     ChannelVariant[]
+  publishJobs  PublishJob[]
   interactions InboxInteraction[]
 
   @@index([workspaceId, platformId])
+}
+
+model OAuthState {
+  id           String     @id @default(cuid())
+  stateHash    String     @unique
+  provider     PlatformId
+  workspaceId  String
+  userId       String
+  codeVerifier String?
+  redirectPath String     @default("/channels")
+  expiresAt    DateTime
+  consumedAt   DateTime?
+  createdAt    DateTime   @default(now())
+
+  workspace ClientWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user      User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, userId, provider])
 }
 
 model ContentAsset {
@@ -107,8 +244,11 @@ model ContentAsset {
   hasLicensedAudio Boolean   @default(false)
   storageKey       String
   fileName         String
+  mimeType         String?
+  sizeBytes        Int?
   approvedByEncif  Boolean   @default(false)
   approvedAt       DateTime?
+  uploadedByUserId String?
   tags             String[]
   notes            String?
   createdAt        DateTime  @default(now())
@@ -141,44 +281,111 @@ model CampaignBrief {
 }
 
 model ChannelVariant {
-  id              String        @id @default(cuid())
-  campaignId      String
-  workspaceId     String
-  accountId       String
-  platformId      PlatformId
-  formatId        String
-  headline        String?
-  caption         String
-  hashtags        String[]
-  ctaText         String?
-  targetUrl       String?
-  assetIds        String[]
-  scheduledFor    DateTime
-  status          VariantStatus @default(DRAFT)
-  encifApproved   Boolean       @default(false)
-  encifApprovedBy String?
-  encifApprovedAt DateTime?
-  productionFlags Json          @default("[]")
-  idempotencyKey  String        @unique
-  attemptCount    Int           @default(0)
-  lastAttemptAt   DateTime?
-  externalPostId  String?
-  externalPostUrl String?
-  lastErrorCode   String?
-  lastErrorDetail String?
-  manualReminderAt DateTime?
-  manualNote      String?
-  liveManualUrl   String?
-  createdAt       DateTime      @default(now())
-  updatedAt       DateTime      @updatedAt
+  id                      String        @id @default(cuid())
+  campaignId              String
+  workspaceId             String
+  accountId               String
+  platformId              PlatformId
+  formatId                String
+  headline                String?
+  caption                 String
+  hashtags                String[]
+  ctaText                 String?
+  targetUrl               String?
+  assetIds                String[]
+  scheduledFor            DateTime
+  status                  VariantStatus @default(DRAFT)
+  contentVersion          Int           @default(1)
+  approvedVersion         Int?
+  approvedByUserId        String?
+  encifApproved           Boolean       @default(false)
+  encifApprovedBy         String?
+  encifApprovedAt         DateTime?
+  changeRequestedNote     String?
+  changeRequestedByUserId String?
+  changeRequestedAt       DateTime?
+  productionFlags         Json          @default("[]")
+  idempotencyKey          String        @unique
+  attemptCount            Int           @default(0)
+  lastAttemptAt           DateTime?
+  externalPostId          String?
+  externalPostUrl         String?
+  lastErrorCode           String?
+  lastErrorDetail         String?
+  manualReminderAt        DateTime?
+  manualNote              String?
+  liveManualUrl           String?
+  createdAt               DateTime      @default(now())
+  updatedAt               DateTime      @updatedAt
 
-  campaign  CampaignBrief        @relation(fields: [campaignId], references: [id], onDelete: Cascade)
-  workspace ClientWorkspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  account   ConnectedAccount     @relation(fields: [accountId], references: [id], onDelete: Cascade)
-  metrics   PostMetricSnapshot[]
+  campaign    CampaignBrief        @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  workspace   ClientWorkspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  account     ConnectedAccount     @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  metrics     PostMetricSnapshot[]
+  publishJobs PublishJob[]
+  comments    VariantComment[]
 
   @@index([workspaceId, status, scheduledFor])
   @@index([campaignId])
+}
+
+model VariantComment {
+  id           String             @id @default(cuid())
+  variantId    String
+  workspaceId  String
+  authorUserId String
+  kind         VariantCommentKind @default(COMMENT)
+  body         String
+  createdAt    DateTime           @default(now())
+
+  variant   ChannelVariant  @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  workspace ClientWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  author    User            @relation(fields: [authorUserId], references: [id], onDelete: Cascade)
+
+  @@index([variantId, createdAt])
+}
+
+model PublishJob {
+  id                     String           @id @default(cuid())
+  variantId              String
+  workspaceId            String
+  accountId              String
+  platformId             PlatformId
+  expectedContentVersion Int
+  idempotencyKey         String           @unique
+  status                 PublishJobStatus @default(QUEUED)
+  scheduledFor           DateTime
+  nextAttemptAt          DateTime
+  attempts               Int              @default(0)
+  maxAttempts            Int              @default(4)
+  lockedAt               DateTime?
+  lockedBy               String?
+  lastErrorCode          String?
+  lastErrorMessage       String?
+  uncertainOutcome       Boolean          @default(false)
+  externalPostId         String?
+  externalPostUrl        String?
+  completedAt            DateTime?
+  createdAt              DateTime         @default(now())
+  updatedAt              DateTime         @updatedAt
+
+  variant   ChannelVariant   @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  workspace ClientWorkspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  account   ConnectedAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextAttemptAt])
+  @@index([variantId, status])
+  @@index([workspaceId, status])
+}
+
+model WorkerHeartbeat {
+  workerId      String    @id
+  status        String    @default("starting")
+  lastPollAt    DateTime  @default(now())
+  lastSuccessAt DateTime?
+  lastError     String?
+  jobsProcessed Int       @default(0)
+  updatedAt     DateTime  @updatedAt
 }
 
 model PostMetricSnapshot {
@@ -198,21 +405,21 @@ model PostMetricSnapshot {
 }
 
 model InboxInteraction {
-  id            String     @id @default(cuid())
-  workspaceId   String
-  accountId     String
-  platformId    PlatformId
-  kind          String
-  authorName    String
-  authorHandle  String
-  message       String
-  status        String     @default("open")
-  replyText     String?
-  repliedAt     DateTime?
-  sourceLabel   String
-  canReplyViaApi Boolean   @default(false)
-  nativeUrl     String
-  receivedAt    DateTime   @default(now())
+  id             String     @id @default(cuid())
+  workspaceId    String
+  accountId      String
+  platformId     PlatformId
+  kind           String
+  authorName     String
+  authorHandle   String
+  message        String
+  status         String     @default("open")
+  replyText      String?
+  repliedAt      DateTime?
+  sourceLabel    String
+  canReplyViaApi Boolean    @default(false)
+  nativeUrl      String
+  receivedAt     DateTime   @default(now())
 
   workspace ClientWorkspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   account   ConnectedAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)

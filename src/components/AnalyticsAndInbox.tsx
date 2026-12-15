@@ -1,181 +1,81 @@
-import React, { useMemo, useState } from 'react';
-import {
-  BarChart3,
-  CheckCircle2,
-  ExternalLink,
-  MessageSquare,
-  Send,
-  Tag,
-} from 'lucide-react';
-import { adapterRegistry } from '../adapters/registry';
-import { RupaAppState } from '../data/demoSeed';
+import React from 'react';
+import { BarChart3, ExternalLink, Info, MessageSquare, Tag } from 'lucide-react';
+import { WorkspaceSnapshot } from '../api/client';
 import { PlatformBadge } from './PlatformGlyph';
 
 interface AnalyticsAndInboxProps {
-  state: RupaAppState;
-  onReplyInbox: (interactionId: string, replyText: string) => void;
+  snapshot: WorkspaceSnapshot;
 }
 
-export const AnalyticsAndInbox: React.FC<AnalyticsAndInboxProps> = ({
-  state,
-  onReplyInbox,
-}) => {
-  const [clientFilter, setClientFilter] = useState<string>(state.activeWorkspaceId);
-  const [platformFilter, setPlatformFilter] = useState<string>('all');
-  const [campaignFilter, setCampaignFilter] = useState<string>('all');
-  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+export const AnalyticsAndInbox: React.FC<AnalyticsAndInboxProps> = ({ snapshot }) => {
+  const { workspace, accounts, variants, interactions, reportingStatus, inboxStatus } = snapshot;
 
-  const publishedPosts = useMemo(() => {
-    return state.variants
-      .filter((v) => v.metrics && (v.status === 'published_auto' || v.status === 'published_manual'))
-      .filter((v) => (clientFilter === 'all' ? true : v.workspaceId === clientFilter))
-      .filter((v) => (platformFilter === 'all' ? true : v.platformId === platformFilter))
-      .filter((v) => (campaignFilter === 'all' ? true : v.campaignId === campaignFilter));
-  }, [state.variants, clientFilter, platformFilter, campaignFilter]);
-
-  const totals = useMemo(() => {
-    return publishedPosts.reduce(
-      (acc, v) => ({
-        reach: acc.reach + (v.metrics?.reach ?? 0),
-        engagement: acc.engagement + (v.metrics?.engagement ?? 0),
-        clicks: acc.clicks + (v.metrics?.clicks ?? 0),
-        enquiries: acc.enquiries + (v.metrics?.trackedEnquiries ?? 0),
-      }),
-      { reach: 0, engagement: 0, clicks: 0, enquiries: 0 }
-    );
-  }, [publishedPosts]);
-
-  // Platform rollup table
-  const platformRollup = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        platformId: string;
-        posts: number;
-        reach: number;
-        engagement: number;
-        clicks: number;
-        enquiries: number;
-        source: string;
-      }
-    >();
-    for (const v of publishedPosts) {
-      const cur = map.get(v.platformId) ?? {
-        platformId: v.platformId,
-        posts: 0,
-        reach: 0,
-        engagement: 0,
-        clicks: 0,
-        enquiries: 0,
-        source: v.metrics?.metricSource ?? adapterRegistry.get(v.platformId).analyticsSourceLabel,
+  const publishedWithMetrics = variants.filter((v) => v.metrics.length > 0);
+  const totals = publishedWithMetrics.reduce(
+    (acc, v) => {
+      const m = v.metrics[0];
+      return {
+        reach: acc.reach + (m?.reach ?? 0),
+        engagement: acc.engagement + (m?.engagement ?? 0),
+        clicks: acc.clicks + (m?.clicks ?? 0),
+        enquiries: acc.enquiries + (m?.trackedEnquiries ?? 0),
       };
-      cur.posts += 1;
-      cur.reach += v.metrics?.reach ?? 0;
-      cur.engagement += v.metrics?.engagement ?? 0;
-      cur.clicks += v.metrics?.clicks ?? 0;
-      cur.enquiries += v.metrics?.trackedEnquiries ?? 0;
-      map.set(v.platformId, cur);
-    }
-    return Array.from(map.values()).sort((a, b) => b.reach - a.reach);
-  }, [publishedPosts]);
-
-  const filteredInbox = useMemo(() => {
-    return state.inbox
-      .filter((i) => (clientFilter === 'all' ? true : i.workspaceId === clientFilter))
-      .filter((i) => (platformFilter === 'all' ? true : i.platformId === platformFilter));
-  }, [state.inbox, clientFilter, platformFilter]);
-
-  const submitReply = (id: string) => {
-    const text = (replyDrafts[id] ?? '').trim();
-    if (!text) return;
-    onReplyInbox(id, text);
-    setReplyDrafts((prev) => ({ ...prev, [id]: '' }));
-  };
+    },
+    { reach: 0, engagement: 0, clicks: 0, enquiries: 0 }
+  );
 
   return (
     <div className="space-y-6">
-      {/* Header + Filters */}
-      <div className="rounded-[22px] bg-[#111115] border border-[#22222B] p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 className="text-xl font-extrabold text-white flex items-center gap-2">
-              <BarChart3 className="w-5 h-5 text-[#EE4216]" />
-              Cross-Platform Reporting & Unified Comments Inbox
-            </h2>
-            <p className="text-xs text-zinc-400 mt-0.5">
-              Results by client, campaign, platform and post — with explicit source labels on every metric and API-scoped reply actions.
-            </p>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-[#1E1E26]">
-          <select
-            value={clientFilter}
-            onChange={(e) => setClientFilter(e.target.value)}
-            className="rounded-xl bg-[#17171D] border border-[#282834] px-3 py-2 text-xs font-semibold text-white"
-          >
-            <option value="all">All Clients</option>
-            {state.workspaces.map((ws) => (
-              <option key={ws.id} value={ws.id}>
-                {ws.name}
-              </option>
-            ))}
-          </select>
-
-          <select
-            value={campaignFilter}
-            onChange={(e) => setCampaignFilter(e.target.value)}
-            className="rounded-xl bg-[#17171D] border border-[#282834] px-3 py-2 text-xs font-semibold text-white"
-          >
-            <option value="all">All Campaigns</option>
-            {state.campaigns.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.title}
-              </option>
-            ))}
-          </select>
-
-          <select
-            value={platformFilter}
-            onChange={(e) => setPlatformFilter(e.target.value)}
-            className="rounded-xl bg-[#17171D] border border-[#282834] px-3 py-2 text-xs font-semibold text-white"
-          >
-            <option value="all">All Platforms</option>
-            {adapterRegistry.listAll().map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.name}
-              </option>
-            ))}
-          </select>
+      <div className="rounded-[22px] bg-[#111115] border border-[#22222B] p-5 space-y-2">
+        <h2 className="text-xl font-extrabold text-white flex items-center gap-2">
+          <BarChart3 className="w-5 h-5 text-[#EE4216]" />
+          Cross-Platform Reporting & Inbox — {workspace.name}
+        </h2>
+        <p className="text-xs text-zinc-400">
+          Every figure below is read directly from PostgreSQL and labeled by its real source and availability. Simulated metrics and fake replies have been removed.
+        </p>
+        <div className="inline-flex items-center gap-2 rounded-xl bg-[#16161D] border border-[#262634] px-3 py-1.5 text-[11px] text-zinc-300">
+          <Info className="w-3.5 h-3.5 text-[#F5C518]" />
+          <span>
+            <strong>Data Source Status:</strong> {reportingStatus.note}
+          </span>
         </div>
       </div>
 
-      {/* 4 Top Metric Cards with Explicit Source Labels */}
+      {/* 4 Top KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         {[
           {
-            label: 'Total Reach',
-            value: totals.reach.toLocaleString(),
+            label: 'Synced Reach',
+            value: publishedWithMetrics.length ? totals.reach.toLocaleString() : '—',
             accent: '#EE4216',
-            source: 'Platform Native APIs + Manual URL Logs',
+            source: publishedWithMetrics.length
+              ? 'PostgreSQL PostMetricSnapshot'
+              : 'Unavailable until provider sync',
           },
           {
-            label: 'Total Engagement',
-            value: totals.engagement.toLocaleString(),
+            label: 'Synced Engagement',
+            value: publishedWithMetrics.length ? totals.engagement.toLocaleString() : '—',
             accent: '#F5C518',
-            source: 'Likes, Comments, Shares, Saves (Native APIs)',
+            source: publishedWithMetrics.length
+              ? 'PostgreSQL PostMetricSnapshot'
+              : 'Unavailable until provider sync',
           },
           {
-            label: 'Outbound Clicks',
-            value: totals.clicks.toLocaleString(),
+            label: 'Tracked Clicks',
+            value: publishedWithMetrics.length ? totals.clicks.toLocaleString() : '—',
             accent: '#38BDF8',
-            source: 'Platform Link Insights + ENCIF UTM',
+            source: publishedWithMetrics.length
+              ? 'Provider API / UTM Tracker'
+              : 'Unavailable until provider sync',
           },
           {
             label: 'Tracked Enquiries',
-            value: totals.enquiries.toLocaleString(),
+            value: publishedWithMetrics.length ? totals.enquiries.toLocaleString() : '—',
             accent: '#4ADE80',
-            source: 'ENCIF UTM Attribution & Form Tracker',
+            source: publishedWithMetrics.length
+              ? 'ENCIF UTM Attribution'
+              : 'Unavailable until UTM attribution linked',
           },
         ].map((card) => (
           <div
@@ -183,124 +83,70 @@ export const AnalyticsAndInbox: React.FC<AnalyticsAndInboxProps> = ({
             className="rounded-[22px] bg-[#111115] border border-[#22222B] p-5"
           >
             <div className="flex items-center gap-2 text-xs font-semibold text-zinc-400">
-              <span
-                className="w-1 h-4 rounded-full"
-                style={{ backgroundColor: card.accent }}
-              />
+              <span className="w-1 h-4 rounded-full" style={{ backgroundColor: card.accent }} />
               {card.label}
             </div>
-            <p className="mt-2.5 text-3xl font-extrabold text-white tabular-nums">
-              {card.value}
-            </p>
+            <p className="mt-2.5 text-3xl font-extrabold text-white tabular-nums">{card.value}</p>
             <p className="mt-2 inline-flex items-center gap-1 text-[10px] text-zinc-400 bg-[#17171E] border border-[#252530] px-2 py-0.5 rounded-full">
-              <Tag className="w-2.5 h-2.5 text-zinc-400" />
-              Source: {card.source}
+              <Tag className="w-2.5 h-2.5" />
+              {card.source}
             </p>
           </div>
         ))}
       </div>
 
-      {/* Platform Rollup + Post-Level Breakdown Table */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
-        <div className="xl:col-span-5 rounded-[22px] bg-[#111115] border border-[#22222B] p-5 space-y-3">
-          <h3 className="text-sm font-extrabold text-white">Results by Platform</h3>
-          <div className="space-y-2.5">
-            {platformRollup.map((row) => {
-              const adapter = adapterRegistry.get(row.platformId as never);
-              return (
-                <div
-                  key={row.platformId}
-                  className="rounded-2xl bg-[#16161C] border border-[#252530] p-3.5 space-y-2"
-                >
-                  <div className="flex items-center justify-between">
-                    <PlatformBadge platformId={adapter.id} size="sm" showName />
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#101014] border border-[#272734] text-zinc-300 font-semibold">
-                      Source: {row.source}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-4 gap-2 text-center pt-1">
-                    <div className="rounded-lg bg-[#111116] p-2">
-                      <span className="block text-[10px] text-zinc-500">Reach</span>
-                      <span className="text-xs font-bold text-white tabular-nums">
-                        {row.reach.toLocaleString()}
-                      </span>
-                    </div>
-                    <div className="rounded-lg bg-[#111116] p-2">
-                      <span className="block text-[10px] text-zinc-500">Engage</span>
-                      <span className="text-xs font-bold text-[#F5C518] tabular-nums">
-                        {row.engagement.toLocaleString()}
-                      </span>
-                    </div>
-                    <div className="rounded-lg bg-[#111116] p-2">
-                      <span className="block text-[10px] text-zinc-500">Clicks</span>
-                      <span className="text-xs font-bold text-sky-300 tabular-nums">
-                        {row.clicks.toLocaleString()}
-                      </span>
-                    </div>
-                    <div className="rounded-lg bg-[#111116] p-2">
-                      <span className="block text-[10px] text-zinc-500">Enquiries</span>
-                      <span className="text-xs font-bold text-[#4ADE80] tabular-nums">
-                        {row.enquiries}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-            {platformRollup.length === 0 && (
-              <p className="text-xs text-zinc-400">No published metrics match this filter yet.</p>
-            )}
-          </div>
-        </div>
-
-        {/* Post-Level Performance Table */}
-        <div className="xl:col-span-7 rounded-[22px] bg-[#111115] border border-[#22222B] p-5 overflow-hidden">
-          <h3 className="text-sm font-extrabold text-white mb-3">
-            Post-Level Performance & Metric Source Audit ({publishedPosts.length})
-          </h3>
+      {/* Post-Level Metrics Table */}
+      <div className="rounded-[22px] bg-[#111115] border border-[#22222B] p-5">
+        <h3 className="text-sm font-extrabold text-white mb-3">
+          Recorded Post Performance Snapshots ({publishedWithMetrics.length})
+        </h3>
+        {publishedWithMetrics.length === 0 ? (
+          <p className="text-xs text-zinc-400">
+            No synced metric snapshots recorded for {workspace.name} yet. Metrics appear here only after a verified provider sync writes real snapshots into PostgreSQL.
+          </p>
+        ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
+            <table className="w-full text-left border-collapse text-xs">
               <thead>
-                <tr className="border-b border-[#23232D] text-[10px] font-bold uppercase tracking-wider text-zinc-500">
-                  <th className="pb-2.5 pr-3">Channel & Post</th>
-                  <th className="pb-2.5 px-2 text-right">Reach</th>
-                  <th className="pb-2.5 px-2 text-right">Engage</th>
-                  <th className="pb-2.5 px-2 text-right">Clicks</th>
-                  <th className="pb-2.5 px-2 text-right">Enquiries</th>
-                  <th className="pb-2.5 pl-3">Data Source</th>
+                <tr className="border-b border-[#23232D] text-[10px] uppercase text-zinc-500">
+                  <th className="pb-2 pr-3">Post</th>
+                  <th className="pb-2 px-2 text-right">Reach</th>
+                  <th className="pb-2 px-2 text-right">Engage</th>
+                  <th className="pb-2 px-2 text-right">Clicks</th>
+                  <th className="pb-2 px-2 text-right">Enquiries</th>
+                  <th className="pb-2 pl-3">Metric Source</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#1D1D25] text-xs">
-                {publishedPosts.map((post) => {
-                  const acc = state.accounts.find((a) => a.id === post.accountId);
+              <tbody className="divide-y divide-[#1D1D25]">
+                {publishedWithMetrics.map((v) => {
+                  const m = v.metrics[0];
+                  const acc = accounts.find((a) => a.id === v.accountId);
                   return (
-                    <tr key={post.id} className="hover:bg-[#16161D]">
+                    <tr key={v.id}>
                       <td className="py-3 pr-3">
-                        <div className="flex items-center gap-2.5">
-                          <PlatformBadge platformId={post.platformId} size="xs" />
-                          <div className="min-w-0">
-                            <p className="font-bold text-white truncate max-w-[200px]">
-                              {post.headline || post.caption.slice(0, 40)}
-                            </p>
+                        <div className="flex items-center gap-2">
+                          <PlatformBadge platformId={v.platformId} size="xs" />
+                          <div>
+                            <p className="font-bold text-white">{v.headline || v.caption.slice(0, 40)}</p>
                             <p className="text-[10px] text-zinc-400">{acc?.displayName}</p>
                           </div>
                         </div>
                       </td>
                       <td className="py-3 px-2 text-right font-semibold text-white tabular-nums">
-                        {post.metrics?.reach.toLocaleString()}
+                        {m.reach.toLocaleString()}
                       </td>
                       <td className="py-3 px-2 text-right font-semibold text-[#F5C518] tabular-nums">
-                        {post.metrics?.engagement.toLocaleString()}
+                        {m.engagement.toLocaleString()}
                       </td>
                       <td className="py-3 px-2 text-right font-semibold text-sky-300 tabular-nums">
-                        {post.metrics?.clicks.toLocaleString()}
+                        {m.clicks.toLocaleString()}
                       </td>
                       <td className="py-3 px-2 text-right font-extrabold text-[#4ADE80] tabular-nums">
-                        {post.metrics?.trackedEnquiries}
+                        {m.trackedEnquiries}
                       </td>
                       <td className="py-3 pl-3">
-                        <span className="inline-block px-2 py-0.5 rounded bg-[#181821] border border-[#282834] text-[10px] text-zinc-300 whitespace-nowrap">
-                          {post.metrics?.metricSource}
+                        <span className="px-2 py-0.5 rounded bg-[#181821] border border-[#282834] text-[10px] text-zinc-300">
+                          {m.metricSource}
                         </span>
                       </td>
                     </tr>
@@ -309,114 +155,56 @@ export const AnalyticsAndInbox: React.FC<AnalyticsAndInboxProps> = ({
               </tbody>
             </table>
           </div>
-        </div>
+        )}
       </div>
 
-      {/* Unified Inbox & Comments Section */}
+      {/* Honest Unified Inbox */}
       <div className="rounded-[24px] bg-[#111115] border border-[#22222B] p-6 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h3 className="text-base font-extrabold text-white flex items-center gap-2">
-              <MessageSquare className="w-4 h-4 text-[#4ADE80]" />
-              Unified Comments & Inbox Management ({filteredInbox.length})
-            </h3>
-            <p className="text-xs text-zinc-400 mt-0.5">
-              Reply directly where the connected platform adapter exposes Comments/Inbox APIs; open native link where platform permissions restrict direct replies.
-            </p>
-          </div>
+        <div>
+          <h3 className="text-base font-extrabold text-white flex items-center gap-2">
+            <MessageSquare className="w-4 h-4 text-[#4ADE80]" />
+            Provider Comments & Inbox ({interactions.length})
+          </h3>
+          <p className="text-xs text-zinc-400 mt-0.5">{inboxStatus.note}</p>
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {filteredInbox.map((item) => {
-            const acc = state.accounts.find((a) => a.id === item.accountId);
-            return (
+        {interactions.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-[#2C2C38] p-6 text-center text-xs text-zinc-400">
+            Inbox unavailable until a verified provider connection with comment/message scopes syncs live interactions.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {interactions.map((item) => (
               <div
                 key={item.id}
-                className="rounded-2xl bg-[#16161C] border border-[#252530] p-4 flex flex-col justify-between gap-3"
+                className="rounded-2xl bg-[#16161C] border border-[#252530] p-4 space-y-2.5"
               >
-                <div>
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2.5">
-                      <PlatformBadge platformId={item.platformId} size="sm" />
-                      <div>
-                        <p className="text-xs font-bold text-white">
-                          {item.authorName}{' '}
-                          <span className="text-zinc-400 font-normal">
-                            ({item.authorHandle})
-                          </span>
-                        </p>
-                        <p className="text-[10px] text-zinc-500">
-                          {acc?.displayName} · {item.kind.toUpperCase()} ·{' '}
-                          {item.sourceLabel}
-                        </p>
-                      </div>
+                <div className="flex items-start justify-between">
+                  <div className="flex items-center gap-2.5">
+                    <PlatformBadge platformId={item.platformId} size="sm" />
+                    <div>
+                      <p className="text-xs font-bold text-white">{item.authorName}</p>
+                      <p className="text-[10px] text-zinc-500">
+                        {item.kind.toUpperCase()} · Source: {item.sourceLabel}
+                      </p>
                     </div>
-                    <span
-                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                        item.status === 'replied'
-                          ? 'bg-[#4ADE80]/15 text-[#4ADE80]'
-                          : 'bg-[#F5C518]/15 text-[#F5C518]'
-                      }`}
-                    >
-                      {item.status === 'replied' ? 'Replied ✓' : 'Open'}
-                    </span>
                   </div>
-
-                  <p className="mt-3 text-xs text-zinc-200 leading-relaxed bg-[#111116] rounded-xl p-3 border border-[#22222C]">
-                    “{item.message}”
-                  </p>
-
-                  {item.replyText && (
-                    <div className="mt-2.5 rounded-xl bg-[#4ADE80]/10 border border-[#4ADE80]/25 p-3 text-xs text-[#86EFAC]">
-                      <span className="font-bold text-[#4ADE80] block text-[10px] uppercase mb-0.5">
-                        ENCIF Reply Sent via {item.sourceLabel}
-                      </span>
-                      {item.replyText}
-                    </div>
-                  )}
+                  <a
+                    href={item.nativeUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-bold text-[#F5C518] hover:underline"
+                  >
+                    Open Native <ExternalLink className="w-3 h-3" />
+                  </a>
                 </div>
-
-                {item.canReplyViaApi ? (
-                  <div className="flex items-center gap-2 pt-2 border-t border-[#22222C]">
-                    <input
-                      placeholder="Write ENCIF response via official API..."
-                      value={replyDrafts[item.id] ?? ''}
-                      onChange={(e) =>
-                        setReplyDrafts((prev) => ({ ...prev, [item.id]: e.target.value }))
-                      }
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') submitReply(item.id);
-                      }}
-                      className="flex-1 rounded-xl bg-[#101014] border border-[#2A2A36] px-3 py-2 text-xs text-white focus:outline-none focus:border-[#4ADE80]"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => submitReply(item.id)}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#4ADE80] hover:bg-[#3BD070] text-[#09090B] text-xs font-extrabold"
-                    >
-                      <Send className="w-3.5 h-3.5" />
-                      Reply
-                    </button>
-                  </div>
-                ) : (
-                  <div className="flex items-center justify-between pt-2 border-t border-[#22222C] text-[11px]">
-                    <span className="text-zinc-400">
-                      Direct API reply unavailable until OAuth verified
-                    </span>
-                    <a
-                      href={item.nativeUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 font-bold text-[#F5C518] hover:underline"
-                    >
-                      Open Native Thread <ExternalLink className="w-3 h-3" />
-                    </a>
-                  </div>
-                )}
+                <p className="text-xs text-zinc-200 bg-[#111116] rounded-xl p-3 border border-[#22222C]">
+                  “{item.message}”
+                </p>
               </div>
-            );
-          })}
-        </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

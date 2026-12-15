@@ -1,0 +1,621 @@
+import assert from 'node:assert/strict';
+import { execSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import bcrypt from 'bcryptjs';
+import EmbeddedPostgres from 'embedded-postgres';
+
+const PG_PORT = 55439;
+const TEST_DB_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'rupa-pg-test-'));
+const TEST_UPLOAD_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'rupa-uploads-test-'));
+
+process.env.NODE_ENV = 'test';
+process.env.APP_ENV = 'production';
+process.env.COOKIE_SECURE = 'false';
+process.env.TOKEN_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+process.env.SESSION_SECRET = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
+process.env.UPLOAD_DIR = TEST_UPLOAD_DIR;
+process.env.DATABASE_URL = `postgresql://postgres:postgres@127.0.0.1:${PG_PORT}/rupa_test?schema=public`;
+
+class CookieJar {
+  cookies = new Map<string, string>();
+  csrfToken = '';
+
+  capture(res: Response) {
+    const rawSetCookies =
+      typeof res.headers.getSetCookie === 'function'
+        ? res.headers.getSetCookie()
+        : res.headers.get('set-cookie')
+        ? [res.headers.get('set-cookie')!]
+        : [];
+
+    for (const raw of rawSetCookies) {
+      const [pair] = raw.split(';');
+      const eq = pair.indexOf('=');
+      if (eq > 0) {
+        const k = pair.slice(0, eq).trim();
+        const v = pair.slice(eq + 1).trim();
+        if (v === '') this.cookies.delete(k);
+        else this.cookies.set(k, v);
+        if (k === 'rupa_csrf') this.csrfToken = decodeURIComponent(v);
+      }
+    }
+  }
+
+  header(): string {
+    return Array.from(this.cookies.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+  }
+}
+
+async function reqJson(
+  baseUrl: string,
+  jar: CookieJar | null,
+  method: string,
+  urlPath: string,
+  body?: unknown,
+  opts?: { omitCsrf?: boolean; formData?: FormData }
+) {
+  const headers: Record<string, string> = {};
+  if (jar) {
+    const c = jar.header();
+    if (c) headers.Cookie = c;
+    if (method !== 'GET' && !opts?.omitCsrf && jar.csrfToken) {
+      headers['X-CSRF-Token'] = jar.csrfToken;
+    }
+  }
+  let payload: BodyInit | undefined;
+  if (opts?.formData) {
+    payload = opts.formData;
+  } else if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    payload = JSON.stringify(body);
+  }
+
+  const res = await fetch(`${baseUrl}${urlPath}`, { method, headers, body: payload });
+  if (jar) jar.capture(res);
+  const text = await res.text();
+  let json: any = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = null;
+  }
+  return { status: res.status, contentType: res.headers.get('content-type') || '', json, text };
+}
+
+async function main() {
+  console.log('1. Starting disposable PostgreSQL 16 instance...');
+  const pg = new EmbeddedPostgres({
+    databaseDir: TEST_DB_DIR,
+    user: 'postgres',
+    password: 'postgres',
+    port: PG_PORT,
+    persistent: false,
+    initdbFlags: ['-E', 'UTF8', '--no-locale'],
+  });
+
+  await pg.initialise();
+  await pg.start();
+  await pg.createDatabase('rupa_test');
+
+  let server: ReturnType<import('express').Express['listen']> | null = null;
+  const results: Array<{ check: string; status: 'PASS' | 'FAIL'; evidence: string }> = [];
+  const pass = (check: string, evidence: string) => {
+    results.push({ check, status: 'PASS', evidence });
+    console.log(`  [PASS] ${check} — ${evidence}`);
+  };
+
+  try {
+    console.log('2. Running Prisma migrations (prisma migrate deploy)...');
+    execSync('npx prisma migrate deploy', {
+      stdio: 'inherit',
+      env: process.env,
+    });
+    pass('Prisma migrations deploy on disposable PostgreSQL', 'Both init + production_auth_rbac_oauth_jobs migrations applied cleanly');
+
+    const { createApp } = await import('../server/index.js');
+    const { prisma } = await import('../server/prisma.js');
+    const { encryptSecret } = await import('../server/crypto.js');
+    const { runSinglePollCycle } = await import('../worker/index.js');
+
+    const app = createApp();
+    await new Promise<void>((resolve) => {
+      server = app.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = server!.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    process.env.APP_URL = baseUrl;
+
+    // T1: Health & Readiness JSON checks (never HTML!)
+    const h = await reqJson(baseUrl, null, 'GET', '/healthz');
+    assert.equal(h.status, 200);
+    assert.match(h.contentType, /application\/json/);
+    assert.equal(h.json.status, 'ok');
+
+    const r = await reqJson(baseUrl, null, 'GET', '/api/readyz');
+    assert.equal(r.status, 200);
+    assert.equal(r.json.database, 'connected');
+
+    const missingApi = await reqJson(baseUrl, null, 'GET', '/api/does-not-exist');
+    assert.equal(missingApi.status, 404);
+    assert.match(missingApi.contentType, /application\/json/);
+    pass('/healthz, /api/readyz & unknown /api/* return JSON', `healthz=${h.status}, readyz.db=${r.json.database}, unknownApi=${missingApi.status}`);
+
+    // T2: Bootstrap ENCIF Admin & Auth + CSRF protection
+    const adminHash = await bcrypt.hash('EncifAdminTest#2026', 10);
+    const adminUser = await prisma.user.create({
+      data: {
+        email: 'admin@encif.test',
+        name: 'Claire Mercer (ENCIF)',
+        passwordHash: adminHash,
+        systemRole: 'ENCIF_ADMIN',
+      },
+    });
+
+    const unauth = await reqJson(baseUrl, null, 'GET', '/api/workspaces');
+    assert.equal(unauth.status, 401);
+
+    const adminJar = new CookieJar();
+    const loginRes = await reqJson(baseUrl, adminJar, 'POST', '/api/auth/login', {
+      email: 'admin@encif.test',
+      password: 'EncifAdminTest#2026',
+    });
+    assert.equal(loginRes.status, 200);
+    assert.ok(adminJar.cookies.has('rupa_session'));
+    assert.ok(adminJar.csrfToken.length > 10);
+
+    // CSRF rejection check
+    const noCsrf = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      '/api/workspaces',
+      { name: 'Should Fail', industry: 'Test', tier: 'TIER_400' },
+      { omitCsrf: true }
+    );
+    assert.equal(noCsrf.status, 403);
+    pass('Invite-only login, HttpOnly session cookie & CSRF enforcement', `unauth=401, login=200, missingCsrf=403`);
+
+    // T3: Create two workspaces, invite Reviewer to WS1 only, verify strict cross-workspace RBAC & revoke
+    const ws1Res = await reqJson(baseUrl, adminJar, 'POST', '/api/workspaces', {
+      name: 'Aurelia Test Studio',
+      industry: 'Skincare',
+      tier: 'TIER_550',
+    });
+    assert.equal(ws1Res.status, 201);
+    const ws1Id = ws1Res.json.workspace.id;
+
+    const ws2Res = await reqJson(baseUrl, adminJar, 'POST', '/api/workspaces', {
+      name: 'Kestrel Private Client',
+      industry: 'Architecture',
+      tier: 'TIER_400',
+    });
+    assert.equal(ws2Res.status, 201);
+    const ws2Id = ws2Res.json.workspace.id;
+
+    // Test invite revocation
+    const revInviteRes = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${ws1Id}/invitations`, {
+      email: 'revoked@client.test',
+      role: 'CLIENT_REVIEWER',
+    });
+    assert.equal(revInviteRes.status, 201);
+    const revokeAction = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${ws1Id}/invitations/${revInviteRes.json.invitation.id}/revoke`
+    );
+    assert.equal(revokeAction.status, 200);
+    const revCheck = await reqJson(baseUrl, null, 'GET', `/api/invitations/${revInviteRes.json.inviteToken}`);
+    assert.equal(revCheck.status, 410);
+
+    // Real reviewer invitation to WS1 ONLY
+    const invRes = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${ws1Id}/invitations`, {
+      email: 'reviewer@aurelia.test',
+      role: 'CLIENT_REVIEWER',
+    });
+    assert.equal(invRes.status, 201);
+
+    const reviewerJar = new CookieJar();
+    const acceptRes = await reqJson(
+      baseUrl,
+      reviewerJar,
+      'POST',
+      `/api/invitations/${invRes.json.inviteToken}/accept`,
+      { name: 'Maya Reviewer', password: 'ClientReviewer#2026' }
+    );
+    assert.equal(acceptRes.status, 201);
+
+    // One-time token cannot be reused
+    const reuseRes = await reqJson(
+      baseUrl,
+      null,
+      'POST',
+      `/api/invitations/${invRes.json.inviteToken}/accept`,
+      { name: 'Second Use', password: 'ClientReviewer#2026' }
+    );
+    assert.equal(reuseRes.status, 410);
+
+    // Reviewer /me sees ONLY WS1
+    const revMe = await reqJson(baseUrl, reviewerJar, 'GET', '/api/auth/me');
+    assert.equal(revMe.status, 200);
+    assert.equal(revMe.json.workspaces.length, 1);
+    assert.equal(revMe.json.workspaces[0].id, ws1Id);
+
+    // Reviewer CAN read WS1, DENIED on WS2 (403)
+    const revWs1 = await reqJson(baseUrl, reviewerJar, 'GET', `/api/workspaces/${ws1Id}/snapshot`);
+    assert.equal(revWs1.status, 200);
+    const revWs2 = await reqJson(baseUrl, reviewerJar, 'GET', `/api/workspaces/${ws2Id}/snapshot`);
+    assert.equal(revWs2.status, 403);
+
+    // Reviewer CAN upload material to WS1, DENIED on WS2
+    const fd1 = new FormData();
+    fd1.append('file', new Blob(['fake png bytes'], { type: 'image/png' }), 'brand-sample.png');
+    fd1.append('title', 'Client Brand Photo');
+    const revUpload = await reqJson(baseUrl, reviewerJar, 'POST', `/api/workspaces/${ws1Id}/assets`, undefined, {
+      formData: fd1,
+    });
+    assert.equal(revUpload.status, 201);
+
+    // Admin uploads confidential file to WS2 -> Reviewer MUST be 403 on file download!
+    const fd2 = new FormData();
+    fd2.append('file', new Blob(['confidential ws2 bytes'], { type: 'image/png' }), 'secret-ws2.png');
+    const ws2Upload = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${ws2Id}/assets`, undefined, {
+      formData: fd2,
+    });
+    assert.equal(ws2Upload.status, 201);
+    const crossMediaRes = await fetch(`${baseUrl}/api/media/${ws2Upload.json.asset.id}/file`, {
+      headers: { Cookie: reviewerJar.header() },
+    });
+    assert.equal(crossMediaRes.status, 403);
+
+    // Add manual destination in WS1 (Admin allowed; Reviewer denied 403)
+    const revManualDeny = await reqJson(baseUrl, reviewerJar, 'POST', `/api/workspaces/${ws1Id}/accounts/manual`, {
+      platformId: 'PINTEREST',
+      displayName: 'Should Fail',
+    });
+    assert.equal(revManualDeny.status, 403);
+
+    const pinManualRes = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${ws1Id}/accounts/manual`, {
+      platformId: 'PINTEREST',
+      displayName: 'Aurelia Pinterest Board',
+      handle: '@aureliapins',
+    });
+    assert.equal(pinManualRes.status, 201);
+    assert.equal(pinManualRes.json.account.connectionState, 'MANUAL_ONLY');
+
+    // Admin creates a campaign + persisted draft in WS1
+    const campRes = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${ws1Id}/campaigns`, {
+      title: 'Winter Botanicals Launch',
+      coreIdea: 'Cold-pressed Devon sea buckthorn serum',
+      variants: [
+        {
+          accountId: pinManualRes.json.account.id,
+          platformId: 'PINTEREST',
+          formatId: 'pin_standard',
+          headline: 'Winter Skin Ritual Pin',
+          caption: 'Initial v1 caption for Pinterest manual handoff.',
+          hashtags: ['#Skincare'],
+          scheduledFor: new Date(Date.now() + 3600 * 1000).toISOString(),
+          submitForApproval: true,
+        },
+      ],
+    });
+    assert.equal(campRes.status, 201);
+    const pinVariantId = campRes.json.variants[0].id;
+
+    // Reviewer CAN comment & request changes on WS1 draft
+    const revComment = await reqJson(
+      baseUrl,
+      reviewerJar,
+      'POST',
+      `/api/workspaces/${ws1Id}/variants/${pinVariantId}/comments`,
+      { body: 'Please mention refillable glass bottle.', requestChanges: true }
+    );
+    assert.equal(revComment.status, 201);
+
+    // Reviewer CANNOT approve, queue, or access Team settings (all 403!)
+    const revApprove = await reqJson(
+      baseUrl,
+      reviewerJar,
+      'POST',
+      `/api/workspaces/${ws1Id}/variants/${pinVariantId}/approve`
+    );
+    assert.equal(revApprove.status, 403);
+
+    const revQueue = await reqJson(
+      baseUrl,
+      reviewerJar,
+      'POST',
+      `/api/workspaces/${ws1Id}/variants/${pinVariantId}/queue`
+    );
+    assert.equal(revQueue.status, 403);
+
+    const revTeam = await reqJson(baseUrl, reviewerJar, 'GET', `/api/workspaces/${ws1Id}/team`);
+    assert.equal(revTeam.status, 403);
+    pass(
+      'Cross-workspace isolation & Client Reviewer RBAC',
+      'ws1=200, ws2=403, ws2Media=403, comment/requestChanges=201, approve/queue/manual/team=403, inviteOneTime+revoke=410'
+    );
+
+    // Verify Account Manager explicit permission gating
+    const amInv = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${ws1Id}/invitations`, {
+      email: 'am@encif.test',
+      role: 'ACCOUNT_MANAGER',
+      canFinalApprove: false,
+      canPublish: false,
+    });
+    const amJar = new CookieJar();
+    await reqJson(baseUrl, amJar, 'POST', `/api/invitations/${amInv.json.inviteToken}/accept`, {
+      name: 'Account Manager',
+      password: 'AccountMgr#2026',
+    });
+    const amApproveDenied = await reqJson(
+      baseUrl,
+      amJar,
+      'POST',
+      `/api/workspaces/${ws1Id}/variants/${pinVariantId}/approve`
+    );
+    assert.equal(amApproveDenied.status, 403);
+
+    // Admin explicitly grants canFinalApprove to Account Manager
+    const teamList = await reqJson(baseUrl, adminJar, 'GET', `/api/workspaces/${ws1Id}/team`);
+    const amMember = teamList.json.members.find((m: any) => m.email === 'am@encif.test');
+    const grantRes = await reqJson(
+      baseUrl,
+      adminJar,
+      'PATCH',
+      `/api/workspaces/${ws1Id}/members/${amMember.id}`,
+      { role: 'ACCOUNT_MANAGER', canFinalApprove: true, canPublish: false }
+    );
+    assert.equal(grantRes.status, 200);
+    const amApproveAllowed = await reqJson(
+      baseUrl,
+      amJar,
+      'POST',
+      `/api/workspaces/${ws1Id}/variants/${pinVariantId}/approve`
+    );
+    assert.equal(amApproveAllowed.status, 200);
+    pass('Account Manager explicit final-approval delegation', 'Before grant=403; after ENCIF admin grant=200');
+
+    // Manual handoff live URL logging
+    const handoffRes = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${ws1Id}/variants/${pinVariantId}/manual-handoff`,
+      { livePostUrl: 'https://www.pinterest.com/pin/1234567890/' }
+    );
+    assert.equal(handoffRes.status, 200);
+    assert.equal(handoffRes.json.variant.status, 'PUBLISHED_MANUAL');
+    pass('Manual handoff live URL persistence', 'Approved Pinterest draft marked PUBLISHED_MANUAL with live URL');
+
+    // T4: Content Versioning, Approval Revocation, Job Cancellation & Durable Worker Recheck
+    // Insert a verified test ConnectedAccount in DB (with encrypted token, autoPublishEnabled=false by default)
+    const connectedTestAcc = await prisma.connectedAccount.create({
+      data: {
+        workspaceId: ws1Id,
+        platformId: 'LINKEDIN',
+        displayName: 'LinkedIn Test Sandbox',
+        handle: 'urn:li:person:test123',
+        accountType: 'LinkedIn Member Profile',
+        connected: true,
+        verifiedLiveApi: true,
+        connectionState: 'CONNECTED',
+        publishingMode: 'AUTO_PUBLISH',
+        externalAccountId: 'urn:li:person:test123',
+        autoPublishEnabled: false,
+        isTestAccount: true,
+        grantedScopes: ['openid', 'profile', 'w_member_social'],
+        encryptedAccessToken: encryptSecret('test-access-token-never-logged'),
+        tokenExpiresAt: new Date(Date.now() + 86400 * 1000),
+      },
+    });
+
+    const liCampRes = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${ws1Id}/campaigns`, {
+      title: 'LinkedIn Approval Version Test',
+      coreIdea: 'Testing approval revocation and worker recheck',
+      variants: [
+        {
+          accountId: connectedTestAcc.id,
+          platformId: 'LINKEDIN',
+          formatId: 'li_article_post',
+          headline: 'Original v1 Headline',
+          caption: 'Original v1 approved copy.',
+          hashtags: ['#ENCIF'],
+          scheduledFor: new Date(Date.now() - 60_000).toISOString(),
+        },
+      ],
+    });
+    const liVariantId = liCampRes.json.variants[0].id;
+
+    // Approve v1
+    const approveV1 = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${ws1Id}/variants/${liVariantId}/approve`
+    );
+    assert.equal(approveV1.status, 200);
+    assert.equal(approveV1.json.variant.approvedVersion, 1);
+
+    // Queue MUST be blocked while autoPublishEnabled is OFF by default!
+    const queueBlocked = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${ws1Id}/variants/${liVariantId}/queue`
+    );
+    assert.equal(queueBlocked.status, 409);
+
+    // ENCIF Admin enables auto-publish on this verified test account
+    const enableAuto = await reqJson(
+      baseUrl,
+      adminJar,
+      'PATCH',
+      `/api/workspaces/${ws1Id}/accounts/${connectedTestAcc.id}/auto-publish`,
+      { autoPublishEnabled: true, isTestAccount: true }
+    );
+    assert.equal(enableAuto.status, 200);
+
+    // Queue succeeds now
+    const queueV1 = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${ws1Id}/variants/${liVariantId}/queue`,
+      { scheduledFor: new Date(Date.now() - 10_000).toISOString() }
+    );
+    assert.equal(queueV1.status, 201);
+    const v1JobId = queueV1.json.job.id;
+
+    // Edit copy -> MUST bump to v2, revoke approval, and cancel queued job!
+    const editRes = await reqJson(
+      baseUrl,
+      adminJar,
+      'PATCH',
+      `/api/workspaces/${ws1Id}/variants/${liVariantId}`,
+      { caption: 'Edited v2 copy after approval!' }
+    );
+    assert.equal(editRes.status, 200);
+    assert.equal(editRes.json.approvalRevoked, true);
+    assert.equal(editRes.json.cancelledJobsCount, 1);
+    assert.equal(editRes.json.variant.contentVersion, 2);
+    assert.equal(editRes.json.variant.encifApproved, false);
+    assert.equal(editRes.json.variant.approvedVersion, null);
+
+    const cancelledJob = await prisma.publishJob.findUnique({ where: { id: v1JobId } });
+    assert.equal(cancelledJob?.status, 'CANCELLED');
+    pass(
+      'Edit revokes approval & cancels queued PublishJob',
+      'v1->v2 revoked encifApproved, cleared approvedVersion, auto-cancelled PublishJob'
+    );
+
+    // Verify worker pre-dispatch safety net against stale/unapproved job
+    const staleJob = await prisma.publishJob.create({
+      data: {
+        variantId: liVariantId,
+        workspaceId: ws1Id,
+        accountId: connectedTestAcc.id,
+        platformId: 'LINKEDIN',
+        expectedContentVersion: 1,
+        idempotencyKey: `stale-test-${Date.now()}`,
+        status: 'QUEUED',
+        scheduledFor: new Date(Date.now() - 5000),
+        nextAttemptAt: new Date(Date.now() - 5000),
+      },
+    });
+    let dispatchCalls = 0;
+    await runSinglePollCycle(prisma, 'test-worker-1', async () => {
+      dispatchCalls += 1;
+      return { kind: 'succeeded', externalPostId: 'should-not-run' };
+    });
+    assert.equal(dispatchCalls, 0);
+    const staleAfter = await prisma.publishJob.findUnique({ where: { id: staleJob.id } });
+    assert.equal(staleAfter?.status, 'CANCELLED');
+    assert.equal(staleAfter?.lastErrorCode, 'APPROVAL_VERSION_MISMATCH');
+
+    // Approve v2, queue, test transient failure -> RETRY_SCHEDULED, then uncertain -> NEEDS_RECONCILIATION
+    await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${ws1Id}/variants/${liVariantId}/approve`);
+    const qV2 = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${ws1Id}/variants/${liVariantId}/queue`, {
+      scheduledFor: new Date(Date.now() - 5000).toISOString(),
+    });
+    assert.equal(qV2.status, 201);
+
+    await runSinglePollCycle(prisma, 'test-worker-1', async () => ({
+      kind: 'transient_failure',
+      errorCode: 'HTTP_429',
+      errorMessage: 'Rate limited',
+    }));
+    const afterTransient = await prisma.publishJob.findUnique({ where: { id: qV2.json.job.id } });
+    assert.equal(afterTransient?.status, 'RETRY_SCHEDULED');
+    assert.ok(afterTransient!.nextAttemptAt.getTime() > Date.now());
+
+    // Force nextAttemptAt to now and simulate uncertain network outcome -> NEEDS_RECONCILIATION
+    await prisma.publishJob.update({
+      where: { id: qV2.json.job.id },
+      data: { nextAttemptAt: new Date(Date.now() - 1000) },
+    });
+    await runSinglePollCycle(prisma, 'test-worker-1', async () => ({
+      kind: 'uncertain_outcome',
+      errorCode: 'UNCERTAIN_NETWORK_OUTCOME',
+      errorMessage: 'Socket closed mid-response',
+    }));
+    const afterUncertain = await prisma.publishJob.findUnique({ where: { id: qV2.json.job.id } });
+    assert.equal(afterUncertain?.status, 'NEEDS_RECONCILIATION');
+    assert.equal(afterUncertain?.uncertainOutcome, true);
+
+    // Readiness reflects healthy worker heartbeat
+    const readyAfterWorker = await reqJson(baseUrl, null, 'GET', '/api/readyz');
+    assert.equal(readyAfterWorker.json.worker.healthy, true);
+    pass(
+      'Durable worker claim, version recheck, backoff retry & uncertain reconciliation',
+      'staleJob=CANCELLED (0 dispatches), transient=RETRY_SCHEDULED, uncertain=NEEDS_RECONCILIATION, readyz.worker.healthy=true'
+    );
+
+    // T5: 11-channel honest states & OAuth credential/PKCE verification
+    const chStatus = await reqJson(baseUrl, adminJar, 'GET', `/api/workspaces/${ws1Id}/channels/status`);
+    assert.equal(chStatus.status, 200);
+    assert.equal(chStatus.json.channels.length, 11);
+
+    const liOauthMissing = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/workspaces/${ws1Id}/oauth/linkedin/start`
+    );
+    assert.equal(liOauthMissing.status, 412);
+    assert.deepEqual(liOauthMissing.json.missingEnvVars, ['LINKEDIN_CLIENT_ID', 'LINKEDIN_CLIENT_SECRET']);
+
+    // Verify TikTok OAuth PKCE S256 URL + DB OAuthState binding when env vars are supplied
+    process.env.TIKTOK_CLIENT_KEY = 'test-client-key-only';
+    process.env.TIKTOK_CLIENT_SECRET = 'test-client-secret-only';
+    const ttStart = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${ws1Id}/oauth/tiktok/start`);
+    assert.equal(ttStart.status, 200);
+    assert.match(ttStart.json.authorizeUrl, /^https:\/\/www\.tiktok\.com\/v2\/auth\/authorize\//);
+    assert.match(ttStart.json.authorizeUrl, /code_challenge_method=S256/);
+    const oauthStateRows = await prisma.oAuthState.findMany({ where: { userId: adminUser.id } });
+    assert.equal(oauthStateRows.length, 1);
+    assert.ok(oauthStateRows[0].codeVerifier?.startsWith('v1:')); // AES-256-GCM encrypted
+    delete process.env.TIKTOK_CLIENT_KEY;
+    delete process.env.TIKTOK_CLIENT_SECRET;
+
+    // Verify snapshot NEVER exposes encrypted tokens
+    const finalSnap = await reqJson(baseUrl, adminJar, 'GET', `/api/workspaces/${ws1Id}/snapshot`);
+    const snapText = JSON.stringify(finalSnap.json);
+    assert.ok(!snapText.includes('encryptedAccessToken'));
+    assert.ok(!snapText.includes('test-access-token'));
+    assert.equal(finalSnap.json.reportingStatus.liveMetricsSyncedCount, 0);
+    assert.equal(finalSnap.json.interactions.length, 0);
+
+    pass(
+      '11-channel honest states, OAuth PKCE/state binding & zero secret/fake-data leakage',
+      '11 channels verified, missing creds=412, TikTok PKCE S256+encrypted verifier persisted, zero tokens or fake metrics in snapshot'
+    );
+
+    console.log('\nALL E2E PRODUCTION VERIFICATION CHECKS PASSED:', results.length);
+  } finally {
+    if (server) {
+      if (typeof (server as any).closeAllConnections === 'function') {
+        (server as any).closeAllConnections();
+      }
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+    }
+    const { prisma } = await import('../server/prisma.js');
+    await prisma.$disconnect();
+    await pg.stop();
+    fs.rmSync(TEST_DB_DIR, { recursive: true, force: true });
+    fs.rmSync(TEST_UPLOAD_DIR, { recursive: true, force: true });
+  }
+}
+
+main()
+  .then(() => process.exit(0))
+  .catch((err) => {
+    console.error('E2E VERIFICATION FAILED:', err);
+    process.exit(1);
+  });

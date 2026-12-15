@@ -1,0 +1,966 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { Router } from 'express';
+import multer from 'multer';
+import { MediaType, PlatformId, PublishJobStatus, VariantStatus } from '@prisma/client';
+import { z } from 'zod';
+import { prisma } from '../prisma.js';
+import {
+  requireAuth,
+  requireCsrf,
+  requireSystemAdmin,
+  requireWorkspaceCapability,
+} from '../auth.js';
+import { resolveWorkspaceAccess } from '../rbac.js';
+import { evaluatePublishEligibility, PROVIDER_CATALOG } from '../oauthProviders.js';
+
+export const workspacesAndContentRouter = Router();
+
+const UPLOAD_DIR = path.resolve(process.env.UPLOAD_DIR || './storage/uploads');
+fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+
+const storage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+    cb(null, UPLOAD_DIR);
+  },
+  filename: (_req, file, cb) => {
+    const safeName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
+    cb(null, `${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${safeName}`);
+  },
+});
+
+const upload = multer({
+  storage,
+  limits: { fileSize: 100 * 1024 * 1024 }, // 100MB max
+});
+
+const PLATFORM_ID_VALUES = Object.keys(PROVIDER_CATALOG) as [PlatformId, ...PlatformId[]];
+
+// --- Workspaces ---
+
+workspacesAndContentRouter.get('/workspaces', requireAuth, async (req, res, next) => {
+  try {
+    const user = req.authUser!;
+    const workspaces =
+      user.systemRole === 'ENCIF_ADMIN'
+        ? await prisma.clientWorkspace.findMany({ orderBy: { createdAt: 'asc' } })
+        : (
+            await prisma.workspaceMembership.findMany({
+              where: { userId: user.id },
+              include: { workspace: true },
+              orderBy: { createdAt: 'asc' },
+            })
+          ).map((m) => m.workspace);
+
+    return res.json({ workspaces });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+const createWorkspaceSchema = z.object({
+  name: z.string().min(2).max(120),
+  industry: z.string().min(2).max(120),
+  website: z.string().url().optional().or(z.literal('')),
+  tier: z.enum(['TIER_400', 'TIER_550']).default('TIER_400'),
+  encifApprovalLead: z.string().min(2).max(120).optional(),
+});
+
+workspacesAndContentRouter.post(
+  '/workspaces',
+  requireAuth,
+  requireCsrf,
+  requireSystemAdmin,
+  async (req, res, next) => {
+    try {
+      const parsed = createWorkspaceSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Invalid workspace fields.', details: parsed.error.flatten() });
+      }
+      const tier = parsed.data.tier;
+      const allowance = tier === 'TIER_550' ? 24 : 12;
+      const workspace = await prisma.clientWorkspace.create({
+        data: {
+          name: parsed.data.name.trim(),
+          industry: parsed.data.industry.trim(),
+          website: parsed.data.website?.trim() || null,
+          tier,
+          monthlyPostAllowance: allowance,
+          encifApprovalMandatory: true,
+          encifApprovalLead: parsed.data.encifApprovalLead?.trim() || req.authUser!.name,
+          isDemo: false,
+          memberships: {
+            create: {
+              userId: req.authUser!.id,
+              role: 'ENCIF_ADMIN',
+              canFinalApprove: true,
+              canPublish: true,
+            },
+          },
+        },
+      });
+      return res.status(201).json({ workspace });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+const updateWorkspaceSchema = z.object({
+  name: z.string().min(2).max(120).optional(),
+  industry: z.string().min(2).max(120).optional(),
+  website: z.string().url().optional().or(z.literal('')),
+  tier: z.enum(['TIER_400', 'TIER_550']).optional(),
+});
+
+workspacesAndContentRouter.patch(
+  '/workspaces/:workspaceId',
+  requireAuth,
+  requireCsrf,
+  requireWorkspaceCapability('workspace:manage_settings'),
+  async (req, res, next) => {
+    try {
+      const parsed = updateWorkspaceSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Invalid workspace update payload.' });
+      }
+      const data: Record<string, unknown> = {};
+      if (parsed.data.name) data.name = parsed.data.name.trim();
+      if (parsed.data.industry) data.industry = parsed.data.industry.trim();
+      if (parsed.data.website !== undefined) data.website = parsed.data.website.trim() || null;
+      if (parsed.data.tier) {
+        data.tier = parsed.data.tier;
+        data.monthlyPostAllowance = parsed.data.tier === 'TIER_550' ? 24 : 12;
+      }
+
+      const workspace = await prisma.clientWorkspace.update({
+        where: { id: req.params.workspaceId },
+        data,
+      });
+      return res.json({ workspace });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+// --- Full Workspace Snapshot (strictly scoped to authorized workspace, zero secret leakage) ---
+
+workspacesAndContentRouter.get(
+  '/workspaces/:workspaceId/snapshot',
+  requireAuth,
+  requireWorkspaceCapability('workspace:read'),
+  async (req, res, next) => {
+    try {
+      const { workspaceId } = req.params;
+      const [
+        workspace,
+        accounts,
+        assets,
+        campaigns,
+        variants,
+        publishJobs,
+        interactions,
+        workerHeartbeats,
+      ] = await Promise.all([
+        prisma.clientWorkspace.findUnique({ where: { id: workspaceId } }),
+        prisma.connectedAccount.findMany({
+          where: { workspaceId },
+          orderBy: { createdAt: 'asc' },
+          // Explicitly omit encryptedAccessToken / encryptedRefreshToken
+          select: {
+            id: true,
+            workspaceId: true,
+            platformId: true,
+            displayName: true,
+            handle: true,
+            accountType: true,
+            connected: true,
+            verifiedLiveApi: true,
+            publishingMode: true,
+            connectionState: true,
+            externalAccountId: true,
+            externalUsername: true,
+            autoPublishEnabled: true,
+            isTestAccount: true,
+            grantedScopes: true,
+            providerMetadata: true,
+            blockerReason: true,
+            tokenExpiresAt: true,
+            lastCheckedAt: true,
+            lastVerifiedAt: true,
+            createdAt: true,
+          },
+        }),
+        prisma.contentAsset.findMany({
+          where: { workspaceId },
+          orderBy: { createdAt: 'desc' },
+        }),
+        prisma.campaignBrief.findMany({
+          where: { workspaceId },
+          orderBy: { createdAt: 'desc' },
+        }),
+        prisma.channelVariant.findMany({
+          where: { workspaceId },
+          include: {
+            metrics: { orderBy: { syncedAt: 'desc' }, take: 1 },
+            comments: {
+              orderBy: { createdAt: 'asc' },
+              include: {
+                author: { select: { id: true, name: true, email: true, systemRole: true } },
+              },
+            },
+            publishJobs: {
+              orderBy: { createdAt: 'desc' },
+              take: 5,
+            },
+          },
+          orderBy: { scheduledFor: 'asc' },
+        }),
+        prisma.publishJob.findMany({
+          where: { workspaceId },
+          orderBy: { createdAt: 'desc' },
+          take: 50,
+        }),
+        prisma.inboxInteraction.findMany({
+          where: { workspaceId },
+          orderBy: { receivedAt: 'desc' },
+        }),
+        prisma.workerHeartbeat.findMany({
+          orderBy: { lastPollAt: 'desc' },
+          take: 3,
+        }),
+      ]);
+
+      if (!workspace) {
+        return res.status(404).json({ error: 'Workspace not found.' });
+      }
+
+      const accountsWithEligibility = accounts.map((acc) => ({
+        ...acc,
+        eligibility: evaluatePublishEligibility(acc),
+      }));
+
+      return res.json({
+        workspace,
+        permissions: req.workspacePerms,
+        accounts: accountsWithEligibility,
+        assets: assets.map((a) => ({
+          ...a,
+          downloadUrl: `/api/media/${a.id}/file`,
+        })),
+        campaigns,
+        variants,
+        publishJobs,
+        interactions,
+        workerHeartbeats,
+        reportingStatus: {
+          mode: workspace.isDemo ? 'demo_environment' : 'production_postgresql',
+          liveMetricsSyncedCount: variants.filter((v) => v.metrics.length > 0).length,
+          note:
+            variants.filter((v) => v.metrics.length > 0).length === 0
+              ? 'No synced provider analytics or manual URL logs yet. Metrics populate only from verified platform syncs or logged live URLs.'
+              : 'All figures are sourced from recorded PostgreSQL snapshots and labeled by origin.',
+        },
+        inboxStatus: {
+          liveSyncedCount: interactions.length,
+          note:
+            interactions.length === 0
+              ? 'No provider comments or messages synced yet. Connect a verified provider with comment/inbox scopes to sync live interactions.'
+              : 'Interactions shown are persisted workspace records; direct API replies are enabled only when verified provider scopes exist.',
+        },
+      });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+// --- Content Bank Media Uploads & Authenticated Downloads ---
+
+workspacesAndContentRouter.post(
+  '/workspaces/:workspaceId/assets',
+  requireAuth,
+  requireCsrf,
+  requireWorkspaceCapability('content:upload_media'),
+  upload.single('file'),
+  async (req, res, next) => {
+    try {
+      const { workspaceId } = req.params;
+      const file = req.file;
+      if (!file) {
+        return res.status(400).json({ error: 'A media file is required (multipart field "file").' });
+      }
+      const isVideo = file.mimetype.startsWith('video/');
+      const isAudio = file.mimetype.startsWith('audio/');
+      const mediaType: MediaType = isVideo
+        ? 'VIDEO'
+        : isAudio
+        ? 'AUDIO'
+        : file.mimetype === 'application/pdf'
+        ? 'DOCUMENT'
+        : 'IMAGE';
+
+      const title =
+        typeof req.body?.title === 'string' && req.body.title.trim()
+          ? req.body.title.trim()
+          : file.originalname.replace(/\.[^.]+$/, '');
+      const aspectRatio =
+        typeof req.body?.aspectRatio === 'string' && req.body.aspectRatio.trim()
+          ? req.body.aspectRatio.trim()
+          : isVideo
+          ? '9:16'
+          : '4:5';
+      const hasLicensedAudio =
+        req.body?.hasLicensedAudio === 'true' || req.body?.hasLicensedAudio === true;
+      const notes =
+        typeof req.body?.notes === 'string' && req.body.notes.trim()
+          ? req.body.notes.trim()
+          : `Uploaded by ${req.authUser!.name}`;
+
+      const asset = await prisma.contentAsset.create({
+        data: {
+          workspaceId,
+          title,
+          mediaType,
+          aspectRatio,
+          resolution: typeof req.body?.resolution === 'string' ? req.body.resolution : 'Original',
+          durationSec: req.body?.durationSec ? Number(req.body.durationSec) : null,
+          hasLicensedAudio,
+          storageKey: file.filename,
+          fileName: file.originalname,
+          mimeType: file.mimetype,
+          sizeBytes: file.size,
+          approvedByEncif: false,
+          uploadedByUserId: req.authUser!.id,
+          tags: [mediaType, aspectRatio],
+          notes,
+        },
+      });
+
+      return res.status(201).json({
+        asset: {
+          ...asset,
+          downloadUrl: `/api/media/${asset.id}/file`,
+        },
+      });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+// Authenticated, workspace-RBAC-enforced file download (prevents cross-workspace media leakage)
+workspacesAndContentRouter.get('/media/:assetId/file', requireAuth, async (req, res, next) => {
+  try {
+    const asset = await prisma.contentAsset.findUnique({
+      where: { id: req.params.assetId },
+    });
+    if (!asset) {
+      return res.status(404).json({ error: 'Media asset not found.' });
+    }
+    const access = await resolveWorkspaceAccess(
+      req.authUser!.id,
+      req.authUser!.systemRole,
+      asset.workspaceId
+    );
+    if (!access) {
+      return res.status(403).json({ error: 'Access denied to this workspace media.' });
+    }
+
+    const fullPath = path.join(UPLOAD_DIR, path.basename(asset.storageKey));
+    if (!fs.existsSync(fullPath)) {
+      return res.status(404).json({ error: 'Stored file missing on disk.' });
+    }
+    if (asset.mimeType) {
+      res.setHeader('Content-Type', asset.mimeType);
+    }
+    res.setHeader('Content-Disposition', `inline; filename="${asset.fileName.replace(/"/g, '')}"`);
+    return res.sendFile(fullPath);
+  } catch (err) {
+    return next(err);
+  }
+});
+
+workspacesAndContentRouter.patch(
+  '/workspaces/:workspaceId/assets/:assetId/approval',
+  requireAuth,
+  requireCsrf,
+  requireWorkspaceCapability('content:approve_media'),
+  async (req, res, next) => {
+    try {
+      const { workspaceId, assetId } = req.params;
+      const existing = await prisma.contentAsset.findFirst({
+        where: { id: assetId, workspaceId },
+      });
+      if (!existing) {
+        return res.status(404).json({ error: 'Asset not found in this workspace.' });
+      }
+      const nextApproved =
+        typeof req.body?.approvedByEncif === 'boolean'
+          ? req.body.approvedByEncif
+          : !existing.approvedByEncif;
+
+      const updated = await prisma.contentAsset.update({
+        where: { id: existing.id },
+        data: {
+          approvedByEncif: nextApproved,
+          approvedAt: nextApproved ? new Date() : null,
+        },
+      });
+      return res.json({ asset: updated });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+// --- Campaigns & Versioned Channel Variants ---
+
+const createCampaignSchema = z.object({
+  title: z.string().min(2).max(160),
+  objective: z.string().max(240).default('Brand awareness & enquiries'),
+  coreIdea: z.string().min(3),
+  targetAudience: z.string().max(200).default('Target audience'),
+  keyTakeaways: z.array(z.string()).default([]),
+  callToAction: z.string().max(200).default('Learn more'),
+  landingUrl: z.string().optional().default(''),
+  utmCampaign: z.string().max(80).default('rupa_campaign'),
+  variants: z
+    .array(
+      z.object({
+        accountId: z.string().min(1),
+        platformId: z.enum(PLATFORM_ID_VALUES),
+        formatId: z.string().min(1),
+        headline: z.string().optional().default(''),
+        caption: z.string().min(1),
+        hashtags: z.array(z.string()).default([]),
+        ctaText: z.string().optional().default(''),
+        targetUrl: z.string().optional().default(''),
+        assetIds: z.array(z.string()).default([]),
+        scheduledFor: z.string().min(1),
+        productionFlags: z.array(z.any()).default([]),
+        submitForApproval: z.boolean().optional().default(false),
+      })
+    )
+    .min(1),
+});
+
+workspacesAndContentRouter.post(
+  '/workspaces/:workspaceId/campaigns',
+  requireAuth,
+  requireCsrf,
+  requireWorkspaceCapability('content:manage_drafts'),
+  async (req, res, next) => {
+    try {
+      const parsed = createCampaignSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res
+          .status(400)
+          .json({ error: 'Invalid campaign or variant payload.', details: parsed.error.flatten() });
+      }
+      const { workspaceId } = req.params;
+
+      // Verify all target accounts belong to this workspace
+      const accountIds = Array.from(new Set(parsed.data.variants.map((v) => v.accountId)));
+      const validAccounts = await prisma.connectedAccount.findMany({
+        where: { workspaceId, id: { in: accountIds } },
+        select: { id: true },
+      });
+      if (validAccounts.length !== accountIds.length) {
+        return res.status(400).json({ error: 'One or more target accounts do not belong to this workspace.' });
+      }
+
+      const result = await prisma.$transaction(async (tx) => {
+        const campaign = await tx.campaignBrief.create({
+          data: {
+            workspaceId,
+            title: parsed.data.title.trim(),
+            objective: parsed.data.objective.trim(),
+            coreIdea: parsed.data.coreIdea.trim(),
+            targetAudience: parsed.data.targetAudience.trim(),
+            keyTakeaways: parsed.data.keyTakeaways,
+            callToAction: parsed.data.callToAction.trim(),
+            landingUrl: parsed.data.landingUrl?.trim() || null,
+            utmCampaign: parsed.data.utmCampaign.trim(),
+            createdBy: req.authUser!.name,
+          },
+        });
+
+        const createdVariants = [];
+        for (const v of parsed.data.variants) {
+          const hasBlocker = (v.productionFlags as Array<{ severity?: string; resolved?: boolean }>).some(
+            (f) => f.severity === 'blocker' && !f.resolved
+          );
+          const status: VariantStatus = hasBlocker
+            ? 'NEEDS_PRODUCTION'
+            : v.submitForApproval
+            ? 'PENDING_ENCIF_APPROVAL'
+            : 'DRAFT';
+
+          const scheduledDate = new Date(v.scheduledFor);
+          const safeDate = Number.isNaN(scheduledDate.getTime())
+            ? new Date(Date.now() + 3600 * 1000)
+            : scheduledDate;
+
+          const created = await tx.channelVariant.create({
+            data: {
+              campaignId: campaign.id,
+              workspaceId,
+              accountId: v.accountId,
+              platformId: v.platformId,
+              formatId: v.formatId,
+              headline: v.headline || null,
+              caption: v.caption,
+              hashtags: v.hashtags,
+              ctaText: v.ctaText || null,
+              targetUrl: v.targetUrl || null,
+              assetIds: v.assetIds,
+              scheduledFor: safeDate,
+              status,
+              contentVersion: 1,
+              approvedVersion: null,
+              encifApproved: false,
+              productionFlags: v.productionFlags,
+              idempotencyKey: `rupa:${campaign.id}:${v.accountId}:${v.formatId}:v1:${Date.now()}-${Math.random()
+                .toString(36)
+                .slice(2, 6)}`,
+            },
+          });
+          createdVariants.push(created);
+        }
+
+        return { campaign, variants: createdVariants };
+      });
+
+      return res.status(201).json(result);
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+const updateVariantSchema = z.object({
+  headline: z.string().optional(),
+  caption: z.string().min(1).optional(),
+  hashtags: z.array(z.string()).optional(),
+  ctaText: z.string().optional(),
+  targetUrl: z.string().optional(),
+  formatId: z.string().optional(),
+  assetIds: z.array(z.string()).optional(),
+  scheduledFor: z.string().optional(),
+  productionFlags: z.array(z.any()).optional(),
+  submitForApproval: z.boolean().optional(),
+});
+
+/**
+ * Editing approved copy or media:
+ * 1. Increments contentVersion.
+ * 2. Revokes encifApproved & clears approvedVersion.
+ * 3. Cancels any queued or retry-scheduled PublishJob for this variant.
+ * 4. Writes an APPROVAL_AUDIT record explaining the revocation.
+ */
+workspacesAndContentRouter.patch(
+  '/workspaces/:workspaceId/variants/:variantId',
+  requireAuth,
+  requireCsrf,
+  requireWorkspaceCapability('content:manage_drafts'),
+  async (req, res, next) => {
+    try {
+      const parsed = updateVariantSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Invalid variant update payload.' });
+      }
+      const { workspaceId, variantId } = req.params;
+      const existing = await prisma.channelVariant.findFirst({
+        where: { id: variantId, workspaceId },
+      });
+      if (!existing) {
+        return res.status(404).json({ error: 'Draft variant not found in this workspace.' });
+      }
+      if (existing.status === 'PUBLISHED_AUTO' || existing.status === 'PUBLISHED_MANUAL') {
+        return res.status(409).json({ error: 'Published posts cannot be modified.' });
+      }
+
+      const contentChanged =
+        (parsed.data.caption !== undefined && parsed.data.caption !== existing.caption) ||
+        (parsed.data.headline !== undefined && (parsed.data.headline || null) !== existing.headline) ||
+        (parsed.data.formatId !== undefined && parsed.data.formatId !== existing.formatId) ||
+        (parsed.data.hashtags !== undefined &&
+          JSON.stringify(parsed.data.hashtags) !== JSON.stringify(existing.hashtags)) ||
+        (parsed.data.assetIds !== undefined &&
+          JSON.stringify(parsed.data.assetIds) !== JSON.stringify(existing.assetIds)) ||
+        (parsed.data.targetUrl !== undefined && (parsed.data.targetUrl || null) !== existing.targetUrl);
+
+      const nextFlags = (parsed.data.productionFlags ?? existing.productionFlags) as Array<{
+        severity?: string;
+        resolved?: boolean;
+      }>;
+      const hasBlocker = Array.isArray(nextFlags) && nextFlags.some((f) => f.severity === 'blocker' && !f.resolved);
+
+      const updated = await prisma.$transaction(async (tx) => {
+        const nextVersion = contentChanged ? existing.contentVersion + 1 : existing.contentVersion;
+        const shouldRevokeApproval = contentChanged && existing.encifApproved;
+
+        let cancelledJobsCount = 0;
+        if (shouldRevokeApproval || contentChanged) {
+          const cancelled = await tx.publishJob.updateMany({
+            where: {
+              variantId: existing.id,
+              status: { in: ['QUEUED', 'RETRY_SCHEDULED'] },
+            },
+            data: {
+              status: 'CANCELLED',
+              lastErrorCode: 'APPROVAL_REVOKED_ON_EDIT',
+              lastErrorMessage: `Cancelled automatically when variant was edited to v${nextVersion} by ${req.authUser!.name}.`,
+            },
+          });
+          cancelledJobsCount = cancelled.count;
+        }
+
+        const nextStatus: VariantStatus = hasBlocker
+          ? 'NEEDS_PRODUCTION'
+          : shouldRevokeApproval
+          ? 'DRAFT'
+          : parsed.data.submitForApproval
+          ? 'PENDING_ENCIF_APPROVAL'
+          : contentChanged
+          ? 'DRAFT'
+          : existing.status;
+
+        const nextScheduledFor = parsed.data.scheduledFor
+          ? new Date(parsed.data.scheduledFor)
+          : existing.scheduledFor;
+
+        const variant = await tx.channelVariant.update({
+          where: { id: existing.id },
+          data: {
+            headline: parsed.data.headline !== undefined ? parsed.data.headline || null : existing.headline,
+            caption: parsed.data.caption ?? existing.caption,
+            hashtags: parsed.data.hashtags ?? existing.hashtags,
+            ctaText: parsed.data.ctaText !== undefined ? parsed.data.ctaText || null : existing.ctaText,
+            targetUrl: parsed.data.targetUrl !== undefined ? parsed.data.targetUrl || null : existing.targetUrl,
+            formatId: parsed.data.formatId ?? existing.formatId,
+            assetIds: parsed.data.assetIds ?? existing.assetIds,
+            scheduledFor: Number.isNaN(nextScheduledFor.getTime())
+              ? existing.scheduledFor
+              : nextScheduledFor,
+            productionFlags: nextFlags,
+            contentVersion: nextVersion,
+            approvedVersion: shouldRevokeApproval ? null : existing.approvedVersion,
+            encifApproved: shouldRevokeApproval ? false : existing.encifApproved,
+            encifApprovedBy: shouldRevokeApproval ? null : existing.encifApprovedBy,
+            encifApprovedAt: shouldRevokeApproval ? null : existing.encifApprovedAt,
+            approvedByUserId: shouldRevokeApproval ? null : existing.approvedByUserId,
+            status: nextStatus,
+          },
+        });
+
+        if (shouldRevokeApproval) {
+          await tx.variantComment.create({
+            data: {
+              variantId: existing.id,
+              workspaceId,
+              authorUserId: req.authUser!.id,
+              kind: 'APPROVAL_AUDIT',
+              body: `Approval revoked automatically because copy/media was edited (v${existing.contentVersion} -> v${nextVersion}). ${cancelledJobsCount} queued publishing job(s) cancelled. Fresh ENCIF approval is required.`,
+            },
+          });
+        }
+
+        return { variant, approvalRevoked: shouldRevokeApproval, cancelledJobsCount };
+      });
+
+      return res.json(updated);
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+// --- Comments & Change Requests (Client Reviewer + AM + ENCIF Admin) ---
+
+const commentSchema = z.object({
+  body: z.string().min(1).max(2000),
+  requestChanges: z.boolean().optional().default(false),
+});
+
+workspacesAndContentRouter.post(
+  '/workspaces/:workspaceId/variants/:variantId/comments',
+  requireAuth,
+  requireCsrf,
+  requireWorkspaceCapability('content:comment_or_request_changes'),
+  async (req, res, next) => {
+    try {
+      const parsed = commentSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Comment text is required.' });
+      }
+      const { workspaceId, variantId } = req.params;
+      const variant = await prisma.channelVariant.findFirst({
+        where: { id: variantId, workspaceId },
+      });
+      if (!variant) {
+        return res.status(404).json({ error: 'Variant not found in this workspace.' });
+      }
+
+      const result = await prisma.$transaction(async (tx) => {
+        const comment = await tx.variantComment.create({
+          data: {
+            variantId: variant.id,
+            workspaceId,
+            authorUserId: req.authUser!.id,
+            kind: parsed.data.requestChanges ? 'CHANGE_REQUEST' : 'COMMENT',
+            body: parsed.data.body.trim(),
+          },
+          include: {
+            author: { select: { id: true, name: true, email: true, systemRole: true } },
+          },
+        });
+
+        if (parsed.data.requestChanges) {
+          await tx.channelVariant.update({
+            where: { id: variant.id },
+            data: {
+              changeRequestedNote: parsed.data.body.trim(),
+              changeRequestedByUserId: req.authUser!.id,
+              changeRequestedAt: new Date(),
+              status:
+                variant.status === 'PUBLISHED_AUTO' || variant.status === 'PUBLISHED_MANUAL'
+                  ? variant.status
+                  : 'DRAFT',
+            },
+          });
+        }
+
+        return comment;
+      });
+
+      return res.status(201).json({ comment: result });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+// --- Final Approval (ENCIF Admin or explicitly permitted Account Manager; Client Reviewer 403) ---
+
+workspacesAndContentRouter.post(
+  '/workspaces/:workspaceId/variants/:variantId/approve',
+  requireAuth,
+  requireCsrf,
+  requireWorkspaceCapability('content:final_approve'),
+  async (req, res, next) => {
+    try {
+      const { workspaceId, variantId } = req.params;
+      const variant = await prisma.channelVariant.findFirst({
+        where: { id: variantId, workspaceId },
+        include: { account: true },
+      });
+      if (!variant) {
+        return res.status(404).json({ error: 'Variant not found in this workspace.' });
+      }
+      const flags = (variant.productionFlags as Array<{ severity?: string; resolved?: boolean }>) || [];
+      if (flags.some((f) => f.severity === 'blocker' && !f.resolved)) {
+        return res.status(409).json({
+          error: 'Resolve all production blockers before granting ENCIF final approval.',
+        });
+      }
+
+      const now = new Date();
+      const eligibility = evaluatePublishEligibility(variant.account);
+      const nextStatus: VariantStatus =
+        variant.account.connectionState === 'MANUAL_ONLY' || !eligibility.eligibleForAutoPublish
+          ? 'MANUAL_HANDOFF_READY'
+          : 'ENCIF_APPROVED';
+
+      const updated = await prisma.$transaction(async (tx) => {
+        const v = await tx.channelVariant.update({
+          where: { id: variant.id },
+          data: {
+            encifApproved: true,
+            approvedVersion: variant.contentVersion,
+            approvedByUserId: req.authUser!.id,
+            encifApprovedBy: req.authUser!.name,
+            encifApprovedAt: now,
+            changeRequestedNote: null,
+            status: nextStatus,
+          },
+        });
+        await tx.variantComment.create({
+          data: {
+            variantId: variant.id,
+            workspaceId,
+            authorUserId: req.authUser!.id,
+            kind: 'APPROVAL_AUDIT',
+            body: `Final ENCIF approval granted for content v${variant.contentVersion} by ${req.authUser!.name}.`,
+          },
+        });
+        return v;
+      });
+
+      return res.json({ variant: updated });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+// --- Durable Job Queueing (ENCIF Admin or explicitly permitted Account Manager; Client Reviewer 403) ---
+
+workspacesAndContentRouter.post(
+  '/workspaces/:workspaceId/variants/:variantId/queue',
+  requireAuth,
+  requireCsrf,
+  requireWorkspaceCapability('content:publish_or_queue'),
+  async (req, res, next) => {
+    try {
+      const { workspaceId, variantId } = req.params;
+      const variant = await prisma.channelVariant.findFirst({
+        where: { id: variantId, workspaceId },
+        include: { account: true },
+      });
+      if (!variant) {
+        return res.status(404).json({ error: 'Variant not found in this workspace.' });
+      }
+      if (!variant.encifApproved || variant.approvedVersion !== variant.contentVersion) {
+        return res.status(409).json({
+          error: `Final ENCIF approval for current version v${variant.contentVersion} is required before queueing.`,
+        });
+      }
+
+      const eligibility = evaluatePublishEligibility(variant.account);
+      if (!eligibility.eligibleForAutoPublish) {
+        return res.status(409).json({
+          error: `Cannot queue automatic publishing for ${variant.account.displayName}: ${eligibility.reasons.join(' ')}`,
+          eligibility,
+        });
+      }
+
+      const scheduledFor = req.body?.scheduledFor
+        ? new Date(req.body.scheduledFor)
+        : variant.scheduledFor;
+      const safeSchedule = Number.isNaN(scheduledFor.getTime()) ? new Date() : scheduledFor;
+
+      const idempotencyKey = `job:${variant.id}:v${variant.contentVersion}:${variant.accountId}`;
+
+      const existingJob = await prisma.publishJob.findUnique({ where: { idempotencyKey } });
+      if (existingJob && existingJob.status !== 'CANCELLED' && existingJob.status !== 'FAILED') {
+        return res.status(200).json({
+          job: existingJob,
+          deduplicated: true,
+        });
+      }
+
+      const result = await prisma.$transaction(async (tx) => {
+        // Cancel any older active jobs for previous versions
+        await tx.publishJob.updateMany({
+          where: {
+            variantId: variant.id,
+            status: { in: ['QUEUED', 'RETRY_SCHEDULED'] },
+          },
+          data: { status: 'CANCELLED', lastErrorMessage: 'Superseded by newer publish job.' },
+        });
+
+        const job = existingJob
+          ? await tx.publishJob.update({
+              where: { id: existingJob.id },
+              data: {
+                status: 'QUEUED' as PublishJobStatus,
+                scheduledFor: safeSchedule,
+                nextAttemptAt: safeSchedule,
+                expectedContentVersion: variant.contentVersion,
+                lastErrorCode: null,
+                lastErrorMessage: null,
+                uncertainOutcome: false,
+              },
+            })
+          : await tx.publishJob.create({
+              data: {
+                variantId: variant.id,
+                workspaceId,
+                accountId: variant.accountId,
+                platformId: variant.platformId,
+                expectedContentVersion: variant.contentVersion,
+                idempotencyKey,
+                status: 'QUEUED',
+                scheduledFor: safeSchedule,
+                nextAttemptAt: safeSchedule,
+                maxAttempts: Number(process.env.MAX_PUBLISH_RETRIES || 4),
+              },
+            });
+
+        const updatedVariant = await tx.channelVariant.update({
+          where: { id: variant.id },
+          data: {
+            scheduledFor: safeSchedule,
+            status: 'SCHEDULED',
+          },
+        });
+
+        return { job, variant: updatedVariant };
+      });
+
+      return res.status(201).json(result);
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+// --- Manual Handoff Logging (Preserves full manual publishing workflow across all 11 channels) ---
+
+const manualHandoffSchema = z.object({
+  reminderAt: z.string().optional(),
+  reminderNote: z.string().max(500).optional(),
+  livePostUrl: z.string().url().optional().or(z.literal('')),
+});
+
+workspacesAndContentRouter.post(
+  '/workspaces/:workspaceId/variants/:variantId/manual-handoff',
+  requireAuth,
+  requireCsrf,
+  requireWorkspaceCapability('content:manual_handoff'),
+  async (req, res, next) => {
+    try {
+      const parsed = manualHandoffSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Provide a valid live post URL or reminder details.' });
+      }
+      const { workspaceId, variantId } = req.params;
+      const variant = await prisma.channelVariant.findFirst({
+        where: { id: variantId, workspaceId },
+      });
+      if (!variant) {
+        return res.status(404).json({ error: 'Variant not found in this workspace.' });
+      }
+
+      const liveUrl = parsed.data.livePostUrl?.trim() || null;
+      if (liveUrl && (!variant.encifApproved || variant.approvedVersion !== variant.contentVersion)) {
+        return res.status(409).json({
+          error: 'Current content version must have ENCIF final approval before logging a live manual URL.',
+        });
+      }
+
+      const reminderDate = parsed.data.reminderAt ? new Date(parsed.data.reminderAt) : null;
+      const updated = await prisma.channelVariant.update({
+        where: { id: variant.id },
+        data: {
+          manualReminderAt:
+            reminderDate && !Number.isNaN(reminderDate.getTime())
+              ? reminderDate
+              : variant.manualReminderAt,
+          manualNote: parsed.data.reminderNote ?? variant.manualNote,
+          liveManualUrl: liveUrl ?? variant.liveManualUrl,
+          externalPostUrl: liveUrl ?? variant.externalPostUrl,
+          status: liveUrl ? 'PUBLISHED_MANUAL' : variant.encifApproved ? 'MANUAL_HANDOFF_READY' : variant.status,
+        },
+      });
+
+      return res.json({ variant: updated });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);

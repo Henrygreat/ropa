@@ -1,27 +1,58 @@
-# Rupa by ENCIF — Multi-Platform Social Studio
+# Rupa by ENCIF — Multi-Platform Social Studio (Production Architecture)
 
-Rupa is ENCIF's multi-platform social media workspace for creating one campaign brief, adapting it into channel-native drafts across **11 networks** (LinkedIn, Instagram, Facebook, TikTok, YouTube, X, Threads, Pinterest, Bluesky, Snapchat, and optional Google Business Profile), enforcing **ENCIF Final Approval**, and managing both **auto-publishing** and **manual handoffs** from a single calendar.
+Rupa is ENCIF's multi-platform social media workspace with PostgreSQL persistence, invite-only role-based access control, content versioned approvals, honest 11-channel provider states, real OAuth 2.0 flows (LinkedIn, Instagram, Facebook, TikTok), and a durable PostgreSQL background publishing worker.
 
-## Core Architecture
-- **Extensible Platform Adapter Registry (`src/adapters/`)**: Add new social networks without rebuilding the composer, calendar, approval flow, or publishing queue.
-- **Create Once, Adapt by Channel (`src/components/MultiChannelComposer.tsx`)**: One brief + Approved Content Bank or uploaded media adapts into distinct LinkedIn, Instagram, Facebook, TikTok, YouTube, and catalog channel versions with per-channel validation and automatic production flags (missing video, 9:16 crop, licensed audio).
-- **Unified Calendar & Independent Queue (`src/components/CalendarAndQueue.tsx`, `src/engine/publishingQueue.ts`)**: Multi-account support per platform, campaign-wide or individual ENCIF approval, fault-isolated per-account execution, and idempotency keys preventing duplicate posts on retry.
-- **Original Rupa Requirements (`src/components/ContentBankAndTiers.tsx`)**: Client workspaces, Approved Content Bank, **£400 Core** and **£550 Multi-Channel Studio** service configurations, and mandatory ENCIF final sign-off before publishing.
-- **Cross-Platform Reporting & Unified Inbox (`src/components/AnalyticsAndInbox.tsx`)**: Reach, engagement, clicks, and tracked enquiries with explicit metric source labels, plus API-scoped comment and inbox management.
+## Security & Access Control
+- **Invite-only authentication**: No open self-registration. Sessions use HttpOnly cookies backed by SHA-256 hashed tokens in PostgreSQL and double-submit `X-CSRF-Token` validation on mutations.
+- **Three server-enforced roles** (`Settings → Team & Access`):
+  - **ENCIF Admin**: Full workspace, member, invitation, integration, approval, and publishing control.
+  - **Account Manager**: Manage content, media, manual destinations, and schedules in assigned workspaces. Final approval and publishing are allowed only when explicitly granted per workspace by an ENCIF admin.
+  - **Client Reviewer**: View assigned workspaces, upload brand material, review drafts, comment, and request changes. Final approval, queueing/publishing, integration management, and team management are blocked with HTTP `403`.
+- **Token encryption**: Provider OAuth access/refresh tokens are encrypted server-side with AES-256-GCM (`TOKEN_ENCRYPTION_KEY`) and never returned to the browser or logged.
 
-## Local Development
+## Bootstrapping the First ENCIF Admin
+After applying migrations against your PostgreSQL database, run inside the `web` container (or locally with `DATABASE_URL` set):
+```bash
+BOOTSTRAP_ADMIN_EMAIL="admin@encif.co.uk" \
+BOOTSTRAP_ADMIN_PASSWORD="StrongPassword123!" \
+BOOTSTRAP_ADMIN_NAME="ENCIF Admin" \
+npm run bootstrap:admin
+```
+Then sign in at `APP_URL`, create client workspaces, and generate one-time expiring invitations in **Settings → Team & Access**.
+
+## Migrations, Backup & Rollback Runbook (Coolify / PostgreSQL)
+
+### 1. Pre-Deploy Backup
+Before running any production migration, take a logical backup from the `postgres` container:
+```bash
+pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom --file="/tmp/rupa_backup_$(date +%Y%m%d_%H%M%S).dump"
+```
+Also back up the persistent uploaded media volume (`rupa_uploads` at `/var/lib/rupa/uploads`).
+
+### 2. Apply Prisma Migrations
+Run from the `web` container (or Coolify pre-deployment command):
+```bash
+npx prisma migrate deploy
+```
+
+### 3. Verify Health & Readiness Endpoints
+- Web/API liveness (JSON): `GET /healthz` → `200 {"status":"ok","service":"rupa-web-api"}`
+- Web/API + DB + Worker readiness (JSON): `GET /api/readyz` → `200 {"status":"ready","database":"connected",...}`
+- Worker polling health (JSON, internal port `8090`): `GET http://worker:8090/healthz`
+
+### 4. Rollback Procedure
+If a deployment must be rolled back:
+1. Scale `worker` to `0` so no jobs claim during rollback.
+2. Redeploy the previous Git commit / container image in Coolify.
+3. If schema changes must be reverted, restore the pre-deploy `pg_dump` archive:
+   ```bash
+   pg_restore --clean --if-exists -U "$POSTGRES_USER" -d "$POSTGRES_DB" /tmp/rupa_backup_<timestamp>.dump
+   ```
+4. Bring `web` and `worker` back up and verify `GET /api/readyz` and worker `:8090/healthz`.
+
+## Verification & Local Build
 ```bash
 npm install
-npm run dev
-```
-
-## Production Build
-```bash
 npm run build
+npm run test:e2e
 ```
-
-## Coolify Deployment (Web App + Background Worker + PostgreSQL)
-1. Create a new **Docker Compose** resource in Coolify pointing to this repository and set the Compose file path to `docker-compose.coolify.yml`.
-2. Configure the environment variables listed in `.env.example` inside Coolify's Environment tab.
-3. Attach your domain to the `web` service (port `8080`, healthcheck `/healthz`).
-4. The `postgres` service automatically initializes the Prisma migration schema (`prisma/migrations/20261214233000_init_rupa_multiplatform/migration.sql`), and `worker` runs the independent background publishing queue (`Dockerfile.worker`, healthcheck `:8090/healthz`).

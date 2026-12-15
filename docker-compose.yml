@@ -8,7 +8,6 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-rupa_prod}
     volumes:
       - rupa_pgdata:/var/lib/postgresql/data
-      - ./prisma/migrations/20261214233000_init_rupa_multiplatform/migration.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-rupa} -d ${POSTGRES_DB:-rupa_prod}"]
       interval: 10s
@@ -19,17 +18,36 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      args:
-        VITE_APP_MODE: ${VITE_APP_MODE:-demo}
-        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-/api}
     restart: unless-stopped
     ports:
       - "${PORT:-8080}:8080"
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      APP_ENV: ${APP_ENV:-production}
+      APP_URL: ${APP_URL:-http://127.0.0.1:8080}
+      PORT: 8080
+      DATABASE_URL: ${DATABASE_URL:-postgresql://rupa:changeme_local_only@postgres:5432/rupa_prod?schema=public}
+      SESSION_SECRET: ${SESSION_SECRET:-replace_with_64_char_random_hex}
+      TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:-replace_with_64_char_random_hex}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      UPLOAD_DIR: /var/lib/rupa/uploads
+      LINKEDIN_CLIENT_ID: ${LINKEDIN_CLIENT_ID:-}
+      LINKEDIN_CLIENT_SECRET: ${LINKEDIN_CLIENT_SECRET:-}
+      LINKEDIN_REDIRECT_URI: ${LINKEDIN_REDIRECT_URI:-}
+      META_APP_ID: ${META_APP_ID:-}
+      META_APP_SECRET: ${META_APP_SECRET:-}
+      META_REDIRECT_URI: ${META_REDIRECT_URI:-}
+      META_INSTAGRAM_REDIRECT_URI: ${META_INSTAGRAM_REDIRECT_URI:-}
+      TIKTOK_CLIENT_KEY: ${TIKTOK_CLIENT_KEY:-}
+      TIKTOK_CLIENT_SECRET: ${TIKTOK_CLIENT_SECRET:-}
+      TIKTOK_REDIRECT_URI: ${TIKTOK_REDIRECT_URI:-}
+    volumes:
+      - rupa_uploads:/var/lib/rupa/uploads
     depends_on:
       postgres:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/api/readyz || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -42,19 +60,12 @@ services:
     environment:
       NODE_ENV: ${NODE_ENV:-production}
       DATABASE_URL: ${DATABASE_URL:-postgresql://rupa:changeme_local_only@postgres:5432/rupa_prod?schema=public}
+      TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:-replace_with_64_char_random_hex}
       WORKER_POLL_INTERVAL_MS: ${WORKER_POLL_INTERVAL_MS:-15000}
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-5}
-      MAX_PUBLISH_RETRIES: ${MAX_PUBLISH_RETRIES:-3}
-      ENCIF_FINAL_APPROVAL_REQUIRED: ${ENCIF_FINAL_APPROVAL_REQUIRED:-true}
-      UPLOAD_DIR: ${UPLOAD_DIR:-/var/lib/rupa/uploads}
-      LINKEDIN_CLIENT_ID: ${LINKEDIN_CLIENT_ID:-}
-      LINKEDIN_CLIENT_SECRET: ${LINKEDIN_CLIENT_SECRET:-}
-      META_APP_ID: ${META_APP_ID:-}
-      META_APP_SECRET: ${META_APP_SECRET:-}
-      TIKTOK_CLIENT_KEY: ${TIKTOK_CLIENT_KEY:-}
-      TIKTOK_CLIENT_SECRET: ${TIKTOK_CLIENT_SECRET:-}
-      YOUTUBE_CLIENT_ID: ${YOUTUBE_CLIENT_ID:-}
-      YOUTUBE_CLIENT_SECRET: ${YOUTUBE_CLIENT_SECRET:-}
+      MAX_PUBLISH_RETRIES: ${MAX_PUBLISH_RETRIES:-4}
+      WORKER_HEALTH_PORT: 8090
+      UPLOAD_DIR: /var/lib/rupa/uploads
     volumes:
       - rupa_uploads:/var/lib/rupa/uploads
     depends_on:

@@ -124,15 +124,15 @@ export function verifySignedMediaParams(params: {
 }
 
 /**
- * Prepares an image file on disk as a Meta-compliant baseline sRGB JPEG buffer.
+ * Prepares an image buffer (loaded from Cloudflare R2 or local disk) as a Meta-compliant baseline sRGB JPEG.
  * Instagram Graph API strictly requires JPEG for feed image_url containers (PNG returns error 36001).
  */
-export async function readAssetAsJpegBuffer(params: {
-  fullPath: string;
+export async function convertBufferToJpeg(params: {
+  raw: Buffer;
   mimeType: string | null;
+  fileName?: string;
 }): Promise<{ buffer: Buffer; mimeType: 'image/jpeg' }> {
-  const raw = fs.readFileSync(params.fullPath);
-  const ext = path.extname(params.fullPath).toLowerCase();
+  const ext = path.extname(params.fileName || '').toLowerCase();
   const isAlreadyJpeg =
     params.mimeType === 'image/jpeg' ||
     params.mimeType === 'image/jpg' ||
@@ -140,11 +140,11 @@ export async function readAssetAsJpegBuffer(params: {
     ext === '.jpeg';
 
   // Verify magic bytes (0xFF 0xD8) when claiming JPEG; re-encode PNG/WebP/others via sharp
-  if (isAlreadyJpeg && raw.length >= 2 && raw[0] === 0xff && raw[1] === 0xd8) {
-    return { buffer: raw, mimeType: 'image/jpeg' };
+  if (isAlreadyJpeg && params.raw.length >= 2 && params.raw[0] === 0xff && params.raw[1] === 0xd8) {
+    return { buffer: params.raw, mimeType: 'image/jpeg' };
   }
 
-  const converted = await sharp(raw)
+  const converted = await sharp(params.raw)
     .rotate()
     .flatten({ background: '#ffffff' })
     .toColorspace('srgb')
@@ -152,4 +152,16 @@ export async function readAssetAsJpegBuffer(params: {
     .toBuffer();
 
   return { buffer: converted, mimeType: 'image/jpeg' };
+}
+
+export async function readAssetAsJpegBuffer(params: {
+  fullPath: string;
+  mimeType: string | null;
+}): Promise<{ buffer: Buffer; mimeType: 'image/jpeg' }> {
+  const raw = fs.readFileSync(params.fullPath);
+  return convertBufferToJpeg({
+    raw,
+    mimeType: params.mimeType,
+    fileName: params.fullPath,
+  });
 }

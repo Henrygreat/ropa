@@ -130,6 +130,9 @@ export interface ApiAsset {
   resolution: string;
   durationSec: number | null;
   hasLicensedAudio: boolean;
+  storageBackend?: 'LOCAL' | 'R2';
+  storageKey?: string;
+  storageStatus?: 'AVAILABLE' | 'MISSING_REPLACEMENT_REQUIRED';
   fileName: string;
   mimeType: string | null;
   sizeBytes: number | null;

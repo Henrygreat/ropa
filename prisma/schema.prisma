@@ -136,6 +136,16 @@ enum VideoRenderJobStatus {
   CANCELLED
 }
 
+enum StorageBackend {
+  LOCAL
+  R2
+}
+
+enum AssetStorageStatus {
+  AVAILABLE
+  MISSING_REPLACEMENT_REQUIRED
+}
+
 model User {
   id           String     @id @default(cuid())
   email        String     @unique
@@ -325,8 +335,10 @@ model ContentAsset {
   aspectRatio      String
   resolution       String
   durationSec      Int?
-  hasLicensedAudio Boolean   @default(false)
+  hasLicensedAudio Boolean            @default(false)
+  storageBackend   StorageBackend     @default(LOCAL)
   storageKey       String
+  storageStatus    AssetStorageStatus @default(AVAILABLE)
   fileName         String
   mimeType         String?
   sizeBytes        Int?

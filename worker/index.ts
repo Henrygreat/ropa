@@ -1,11 +1,12 @@
 import 'dotenv/config';
-import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
-import path from 'node:path';
 import { PlatformId, PrismaClient, PublishJob } from '@prisma/client';
 import { decryptSecret } from '../server/crypto.js';
-import { createSignedMediaUrl } from '../server/mediaSigning.js';
+import {
+  createProviderMediaDownloadUrl,
+  mediaObjectExists,
+} from '../server/mediaStorage.js';
 import { evaluatePublishEligibility } from '../server/oauthProviders.js';
 import {
   DispatchAssetSummary,
@@ -17,7 +18,6 @@ const WORKER_ID = process.env.WORKER_ID || `rupa-worker-${os.hostname()}-${proce
 const POLL_INTERVAL_MS = Number(process.env.WORKER_POLL_INTERVAL_MS || 15000);
 const WORKER_CONCURRENCY = Math.max(1, Math.min(20, Number(process.env.WORKER_CONCURRENCY || 5)));
 const HEALTH_PORT = Number(process.env.WORKER_HEALTH_PORT || 8090);
-const UPLOAD_DIR = path.resolve(process.env.UPLOAD_DIR || './storage/uploads');
 
 let lastPollAt: Date | null = null;
 let lastSuccessAt: Date | null = null;
@@ -153,15 +153,18 @@ export async function dispatchToLiveProvider(
     };
   }
 
-  // Verify required local media file exists on disk before calling Meta
+  // Verify required media object exists in Cloudflare R2 (or local storage) before calling Meta
   const requiredMediaAsset = support.primaryImageAsset || support.primaryVideoAsset;
   if (support.requiresSignedMediaUrl && requiredMediaAsset) {
-    const filePath = path.join(UPLOAD_DIR, path.basename(requiredMediaAsset.storageKey));
-    if (!fs.existsSync(filePath)) {
+    const exists = await mediaObjectExists({
+      storageBackend: requiredMediaAsset.storageBackend,
+      storageKey: requiredMediaAsset.storageKey,
+    });
+    if (!exists) {
       return {
         kind: 'permanent_failure',
-        errorCode: 'MEDIA_FILE_MISSING_ON_DISK',
-        errorMessage: `Attached media file "${requiredMediaAsset.fileName}" is missing from UPLOAD_DIR (${UPLOAD_DIR}). Confirm web and worker share the same persistent uploads volume.`,
+        errorCode: 'MEDIA_OBJECT_MISSING',
+        errorMessage: `Attached media "${requiredMediaAsset.fileName}" is missing from ${requiredMediaAsset.storageBackend} storage (${requiredMediaAsset.storageKey}). Replace the file in Content Bank before retrying.`,
       };
     }
   }
@@ -235,11 +238,15 @@ export async function dispatchToLiveProvider(
       }
 
       if (support.primaryVideoAsset) {
-        const signed = createSignedMediaUrl({
+        const signed = await createProviderMediaDownloadUrl({
           assetId: support.primaryVideoAsset.id,
           workspaceId: params.workspaceId,
+          storageBackend: support.primaryVideoAsset.storageBackend,
+          storageKey: support.primaryVideoAsset.storageKey,
+          mimeType: support.primaryVideoAsset.mimeType,
+          fileName: support.primaryVideoAsset.fileName,
+          requireJpeg: false,
           ttlSeconds: 900,
-          asJpeg: false,
         });
         if (!signed.ok) {
           return {
@@ -276,11 +283,15 @@ export async function dispatchToLiveProvider(
       }
 
       if (support.primaryImageAsset) {
-        const signed = createSignedMediaUrl({
+        const signed = await createProviderMediaDownloadUrl({
           assetId: support.primaryImageAsset.id,
           workspaceId: params.workspaceId,
+          storageBackend: support.primaryImageAsset.storageBackend,
+          storageKey: support.primaryImageAsset.storageKey,
+          mimeType: support.primaryImageAsset.mimeType,
+          fileName: support.primaryImageAsset.fileName,
+          requireJpeg: false,
           ttlSeconds: 900,
-          asJpeg: false,
         });
         if (!signed.ok) {
           return {
@@ -398,12 +409,17 @@ export async function dispatchToLiveProvider(
       const isReelVideo = Boolean(support.primaryVideoAsset);
       const targetAsset = support.primaryVideoAsset || support.primaryImageAsset!;
 
-      // Mint a short-lived signed HTTPS URL (JPEG for single-image feed, original MP4 for Reels)
-      const signed = createSignedMediaUrl({
+      // Issue short-lived HTTPS download URL (direct presigned private R2 URL for native JPEG / MP4,
+      // or Rupa HMAC-signed HTTPS JPEG transcode URL when converting PNG/WebP for Instagram)
+      const signed = await createProviderMediaDownloadUrl({
         assetId: targetAsset.id,
         workspaceId: params.workspaceId,
+        storageBackend: targetAsset.storageBackend,
+        storageKey: targetAsset.storageKey,
+        mimeType: targetAsset.mimeType,
+        fileName: targetAsset.fileName,
+        requireJpeg: !isReelVideo,
         ttlSeconds: 900,
-        asJpeg: !isReelVideo,
       });
       if (!signed.ok) {
         return {
@@ -706,7 +722,9 @@ export async function processClaimedJob(
           id: true,
           mediaType: true,
           mimeType: true,
+          storageBackend: true,
           storageKey: true,
+          storageStatus: true,
           fileName: true,
         },
       })

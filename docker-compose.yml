@@ -32,6 +32,14 @@ services:
       SESSION_SECRET: ${SESSION_SECRET:-replace_with_64_char_random_hex}
       TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:-replace_with_64_char_random_hex}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-r2}
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
+      R2_ENDPOINT: ${R2_ENDPOINT:-}
+      R2_BUCKET: ${R2_BUCKET:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+      R2_REGION: ${R2_REGION:-auto}
+      R2_SIGNED_URL_TTL_SECONDS: ${R2_SIGNED_URL_TTL_SECONDS:-900}
       UPLOAD_DIR: /var/lib/rupa/uploads
       LINKEDIN_CLIENT_ID: ${LINKEDIN_CLIENT_ID:-}
       LINKEDIN_CLIENT_SECRET: ${LINKEDIN_CLIENT_SECRET:-}
@@ -69,6 +77,14 @@ services:
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-5}
       MAX_PUBLISH_RETRIES: ${MAX_PUBLISH_RETRIES:-4}
       WORKER_HEALTH_PORT: 8090
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-r2}
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
+      R2_ENDPOINT: ${R2_ENDPOINT:-}
+      R2_BUCKET: ${R2_BUCKET:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+      R2_REGION: ${R2_REGION:-auto}
+      R2_SIGNED_URL_TTL_SECONDS: ${R2_SIGNED_URL_TTL_SECONDS:-900}
       UPLOAD_DIR: /var/lib/rupa/uploads
     volumes:
       - rupa_uploads:/var/lib/rupa/uploads
@@ -91,6 +107,14 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgresql://rupa:changeme_local_only@postgres:5432/rupa_prod?schema=public}
       VIDEO_WORKER_POLL_INTERVAL_MS: ${VIDEO_WORKER_POLL_INTERVAL_MS:-5000}
       VIDEO_WORKER_HEALTH_PORT: 8091
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-r2}
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
+      R2_ENDPOINT: ${R2_ENDPOINT:-}
+      R2_BUCKET: ${R2_BUCKET:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+      R2_REGION: ${R2_REGION:-auto}
+      R2_SIGNED_URL_TTL_SECONDS: ${R2_SIGNED_URL_TTL_SECONDS:-900}
       UPLOAD_DIR: /var/lib/rupa/uploads
     volumes:
       - rupa_uploads:/var/lib/rupa/uploads

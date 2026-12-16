@@ -1,5 +1,3 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { Router } from 'express';
 import multer from 'multer';
 import { MediaType, PlatformId, PublishJobStatus, VariantStatus } from '@prisma/client';
@@ -13,28 +11,21 @@ import {
 } from '../auth.js';
 import { resolveWorkspaceAccess } from '../rbac.js';
 import { evaluatePublishEligibility, PROVIDER_CATALOG } from '../oauthProviders.js';
-import { readAssetAsJpegBuffer, verifySignedMediaParams } from '../mediaSigning.js';
+import { convertBufferToJpeg, verifySignedMediaParams } from '../mediaSigning.js';
+import {
+  getMediaObjectBuffer,
+  MediaObjectMissingError,
+  mediaObjectExists,
+  putMediaObject,
+} from '../mediaStorage.js';
 import { evaluateAutoPublishDispatchSupport } from '../publishSupport.js';
 import { validateVariantServerSide } from '../variantValidation.js';
 
 export const workspacesAndContentRouter = Router();
 
-const UPLOAD_DIR = path.resolve(process.env.UPLOAD_DIR || './storage/uploads');
-fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => {
-    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-    cb(null, UPLOAD_DIR);
-  },
-  filename: (_req, file, cb) => {
-    const safeName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
-    cb(null, `${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${safeName}`);
-  },
-});
-
+// All uploads route through the unified storage module (Cloudflare R2 in production, local fallback in dev)
 const upload = multer({
-  storage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 100 * 1024 * 1024 }, // 100MB max
 });
 
@@ -526,6 +517,14 @@ workspacesAndContentRouter.post(
           ? req.body.notes.trim()
           : `Uploaded by ${req.authUser!.name}`;
 
+      const stored = await putMediaObject({
+        workspaceId,
+        fileName: file.originalname,
+        buffer: file.buffer,
+        contentType: file.mimetype || 'application/octet-stream',
+        prefix: 'content-bank',
+      });
+
       const asset = await prisma.contentAsset.create({
         data: {
           workspaceId,
@@ -535,10 +534,12 @@ workspacesAndContentRouter.post(
           resolution: typeof req.body?.resolution === 'string' ? req.body.resolution : 'Original',
           durationSec: req.body?.durationSec ? Number(req.body.durationSec) : null,
           hasLicensedAudio,
-          storageKey: file.filename,
+          storageBackend: stored.storageBackend,
+          storageKey: stored.storageKey,
+          storageStatus: 'AVAILABLE',
           fileName: file.originalname,
           mimeType: file.mimetype,
-          sizeBytes: file.size,
+          sizeBytes: stored.sizeBytes,
           approvedByEncif: false,
           uploadedByUserId: req.authUser!.id,
           tags: [mediaType, aspectRatio],
@@ -558,8 +559,62 @@ workspacesAndContentRouter.post(
   }
 );
 
-// Short-lived HMAC-SHA256 signed public media fetch endpoint for Meta Graph API container/photo ingestion.
-// Requires a valid unexpired signature bound to assetId + workspaceId; never requires user session cookies.
+// Replace a missing or obsolete asset file in place (preserves assetId references & restores storageStatus=AVAILABLE)
+workspacesAndContentRouter.post(
+  '/workspaces/:workspaceId/assets/:assetId/replace',
+  requireAuth,
+  requireCsrf,
+  requireWorkspaceCapability('content:upload_media'),
+  upload.single('file'),
+  async (req, res, next) => {
+    try {
+      const { workspaceId, assetId } = req.params;
+      const file = req.file;
+      if (!file) {
+        return res.status(400).json({ error: 'A replacement media file is required (multipart field "file").' });
+      }
+      const existing = await prisma.contentAsset.findFirst({
+        where: { id: assetId, workspaceId },
+      });
+      if (!existing) {
+        return res.status(404).json({ error: 'Asset not found in this workspace.' });
+      }
+
+      const stored = await putMediaObject({
+        workspaceId,
+        fileName: file.originalname,
+        buffer: file.buffer,
+        contentType: file.mimetype || 'application/octet-stream',
+        prefix: 'content-bank',
+      });
+
+      const updated = await prisma.contentAsset.update({
+        where: { id: existing.id },
+        data: {
+          storageBackend: stored.storageBackend,
+          storageKey: stored.storageKey,
+          storageStatus: 'AVAILABLE',
+          fileName: file.originalname,
+          mimeType: file.mimetype,
+          sizeBytes: stored.sizeBytes,
+          notes: `Replaced by ${req.authUser!.name} (${stored.storageBackend})`,
+        },
+      });
+
+      return res.json({
+        asset: {
+          ...updated,
+          downloadUrl: `/api/media/${updated.id}/file`,
+        },
+      });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+// Short-lived HMAC-SHA256 signed media fetch endpoint (used for PNG->JPEG Instagram transcoding or LOCAL fallback).
+// Reads from unified storage (private Cloudflare R2 or local disk) and never requires user session cookies.
 workspacesAndContentRouter.get('/media/signed/:assetId', async (req, res, next) => {
   try {
     const assetId = req.params.assetId;
@@ -585,9 +640,25 @@ workspacesAndContentRouter.get('/media/signed/:assetId', async (req, res, next) 
       return res.status(403).json({ error: verified.reason || 'Invalid or expired media signature.' });
     }
 
-    const fullPath = path.join(UPLOAD_DIR, path.basename(asset.storageKey));
-    if (!fs.existsSync(fullPath)) {
-      return res.status(404).json({ error: 'Stored media file missing on disk.' });
+    let obj: { buffer: Buffer; contentType: string | null; sizeBytes: number };
+    try {
+      obj = await getMediaObjectBuffer({
+        storageBackend: asset.storageBackend,
+        storageKey: asset.storageKey,
+      });
+    } catch (err) {
+      if (err instanceof MediaObjectMissingError) {
+        await prisma.contentAsset
+          .update({
+            where: { id: asset.id },
+            data: { storageStatus: 'MISSING_REPLACEMENT_REQUIRED' },
+          })
+          .catch(() => {});
+        return res.status(404).json({
+          error: 'Stored media file is missing and has been flagged for replacement.',
+        });
+      }
+      throw err;
     }
 
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
@@ -595,9 +666,10 @@ workspacesAndContentRouter.get('/media/signed/:assetId', async (req, res, next) 
 
     if (fmt === 'jpeg' && asset.mediaType === 'IMAGE') {
       try {
-        const converted = await readAssetAsJpegBuffer({
-          fullPath,
+        const converted = await convertBufferToJpeg({
+          raw: obj.buffer,
           mimeType: asset.mimeType,
+          fileName: asset.fileName,
         });
         res.setHeader('Content-Type', converted.mimeType);
         res.setHeader('Content-Length', String(converted.buffer.length));
@@ -614,17 +686,16 @@ workspacesAndContentRouter.get('/media/signed/:assetId', async (req, res, next) 
       }
     }
 
-    if (asset.mimeType) {
-      res.setHeader('Content-Type', asset.mimeType);
-    }
+    res.setHeader('Content-Type', asset.mimeType || obj.contentType || 'application/octet-stream');
+    res.setHeader('Content-Length', String(obj.buffer.length));
     res.setHeader('Content-Disposition', `inline; filename="${asset.fileName.replace(/"/g, '')}"`);
-    return res.sendFile(fullPath);
+    return res.status(200).send(obj.buffer);
   } catch (err) {
     return next(err);
   }
 });
 
-// Authenticated, workspace-RBAC-enforced file download (prevents cross-workspace media leakage)
+// Authenticated, workspace-RBAC-enforced preview & download (supports HTTP Range for MP4 video seeking)
 workspacesAndContentRouter.get('/media/:assetId/file', requireAuth, async (req, res, next) => {
   try {
     const asset = await prisma.contentAsset.findUnique({
@@ -642,15 +713,50 @@ workspacesAndContentRouter.get('/media/:assetId/file', requireAuth, async (req, 
       return res.status(403).json({ error: 'Access denied to this workspace media.' });
     }
 
-    const fullPath = path.join(UPLOAD_DIR, path.basename(asset.storageKey));
-    if (!fs.existsSync(fullPath)) {
-      return res.status(404).json({ error: 'Stored file missing on disk.' });
+    let obj: { buffer: Buffer; contentType: string | null; sizeBytes: number };
+    try {
+      obj = await getMediaObjectBuffer({
+        storageBackend: asset.storageBackend,
+        storageKey: asset.storageKey,
+      });
+    } catch (err) {
+      if (err instanceof MediaObjectMissingError) {
+        await prisma.contentAsset
+          .update({
+            where: { id: asset.id },
+            data: { storageStatus: 'MISSING_REPLACEMENT_REQUIRED' },
+          })
+          .catch(() => {});
+        return res.status(404).json({
+          error:
+            'Stored file is missing from storage and has been flagged for replacement. Upload a replacement file in Content Bank.',
+        });
+      }
+      throw err;
     }
-    if (asset.mimeType) {
-      res.setHeader('Content-Type', asset.mimeType);
-    }
+
+    const contentType = asset.mimeType || obj.contentType || 'application/octet-stream';
+    const total = obj.buffer.length;
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Disposition', `inline; filename="${asset.fileName.replace(/"/g, '')}"`);
-    return res.sendFile(fullPath);
+
+    const range = req.headers.range;
+    if (range && range.startsWith('bytes=')) {
+      const [startStr, endStr] = range.replace('bytes=', '').split('-');
+      const start = Math.max(0, Number(startStr || 0));
+      const end = endStr ? Math.min(total - 1, Number(endStr)) : total - 1;
+      if (Number.isFinite(start) && Number.isFinite(end) && start <= end && start < total) {
+        const chunk = obj.buffer.subarray(start, end + 1);
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        res.setHeader('Content-Length', String(chunk.length));
+        return res.send(chunk);
+      }
+    }
+
+    res.setHeader('Content-Length', String(total));
+    return res.status(200).send(obj.buffer);
   } catch (err) {
     return next(err);
   }
@@ -1234,7 +1340,9 @@ workspacesAndContentRouter.post(
               aspectRatio: true,
               hasLicensedAudio: true,
               mimeType: true,
+              storageBackend: true,
               storageKey: true,
+              storageStatus: true,
               fileName: true,
             },
           })
@@ -1278,11 +1386,20 @@ workspacesAndContentRouter.post(
 
       const requiredMedia = support.primaryImageAsset || support.primaryVideoAsset;
       if (support.requiresSignedMediaUrl && requiredMedia) {
-        const fullPath = path.join(UPLOAD_DIR, path.basename(requiredMedia.storageKey));
-        if (!fs.existsSync(fullPath)) {
+        const exists = await mediaObjectExists({
+          storageBackend: requiredMedia.storageBackend,
+          storageKey: requiredMedia.storageKey,
+        });
+        if (!exists) {
+          await prisma.contentAsset
+            .update({
+              where: { id: requiredMedia.id },
+              data: { storageStatus: 'MISSING_REPLACEMENT_REQUIRED' },
+            })
+            .catch(() => {});
           return res.status(409).json({
-            error: `Cannot schedule auto-publish because attached media "${requiredMedia.fileName}" is missing on disk. Re-upload or re-render it before scheduling.`,
-            code: 'MEDIA_FILE_MISSING_ON_DISK',
+            error: `Cannot schedule auto-publish because attached media "${requiredMedia.fileName}" is missing from ${requiredMedia.storageBackend} storage and has been flagged for replacement. Replace the file in Content Bank before scheduling.`,
+            code: 'MEDIA_REPLACEMENT_REQUIRED',
           });
         }
       }

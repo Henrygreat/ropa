@@ -15,11 +15,14 @@
     "video-worker": "node dist-server/worker/videoWorker.js",
     "prisma:generate": "prisma generate",
     "prisma:migrate:deploy": "prisma migrate deploy",
+    "media:migrate:r2": "tsx server/scripts/migrateMediaToR2.ts",
     "bootstrap:admin": "tsx server/scripts/bootstrapAdmin.ts",
     "test:e2e": "tsx tests/e2e.verify.ts",
     "preview": "vite preview --port 4173 --host 127.0.0.1"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1191.0",
+    "@aws-sdk/s3-request-presigner": "^3.1191.0",
     "@prisma/client": "^5.22.0",
     "bcryptjs": "^2.4.3",
     "cookie-parser": "^1.4.7",

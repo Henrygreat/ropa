@@ -1,8 +1,8 @@
-import path from 'node:path';
 import { Router } from 'express';
 import { VariantStatus } from '@prisma/client';
 import { z } from 'zod';
 import { requireAuth, requireCsrf, requireWorkspaceCapability } from '../auth.js';
+import { materializeMediaToTempFile } from '../mediaStorage.js';
 import { prisma } from '../prisma.js';
 import { validateVariantServerSide } from '../variantValidation.js';
 import {
@@ -16,8 +16,6 @@ import {
 } from '../videoStudioEngine.js';
 
 export const videoStudioRouter = Router();
-
-const UPLOAD_DIR = path.resolve(process.env.UPLOAD_DIR || './storage/uploads');
 
 async function validateOwnedAssets(workspaceId: string, assetIds: string[]): Promise<boolean> {
   const unique = Array.from(new Set(assetIds.filter(Boolean)));
@@ -138,9 +136,21 @@ videoStudioRouter.post(
       for (const a of wsAssets.filter((x) => x.mediaType === 'VIDEO').slice(0, 4)) {
         let dur = a.durationSec || 0;
         if (!dur) {
-          const fp = path.join(UPLOAD_DIR, path.basename(a.storageKey));
-          const info = await probeMediaFile(fp).catch(() => ({ durationSec: 15 }));
-          dur = info.durationSec || 15;
+          try {
+            const mat = await materializeMediaToTempFile({
+              storageBackend: a.storageBackend,
+              storageKey: a.storageKey,
+              fileName: a.fileName,
+            });
+            try {
+              const info = await probeMediaFile(mat.filePath).catch(() => ({ durationSec: 15 }));
+              dur = info.durationSec || 15;
+            } finally {
+              mat.cleanup();
+            }
+          } catch {
+            dur = 15;
+          }
         }
         videoAssets.push({ id: a.id, title: a.title, durationSec: dur });
       }
@@ -258,17 +268,27 @@ videoStudioRouter.post(
         });
       }
 
-      const fullPath = path.join(UPLOAD_DIR, path.basename(asset.storageKey));
-      const { segments, durationSec, providerLabel } = await transcribeSpokenFootage({
-        assetId: asset.id,
-        fullPath,
+      const mat = await materializeMediaToTempFile({
+        storageBackend: asset.storageBackend,
+        storageKey: asset.storageKey,
         fileName: asset.fileName,
-        speakerName,
-        spokenNotes,
-        workspaceName: ws.name,
-        briefSummary: project.briefSummary,
-        approvedFacts: ws.approvedFacts,
       });
+      let transcribeOutput;
+      try {
+        transcribeOutput = await transcribeSpokenFootage({
+          assetId: asset.id,
+          fullPath: mat.filePath,
+          fileName: asset.fileName,
+          speakerName,
+          spokenNotes,
+          workspaceName: ws.name,
+          briefSummary: project.briefSummary,
+          approvedFacts: ws.approvedFacts,
+        });
+      } finally {
+        mat.cleanup();
+      }
+      const { segments, durationSec, providerLabel } = transcribeOutput;
 
       const updated = await prisma.videoStudioProject.update({
         where: { id: project.id },
@@ -352,12 +372,28 @@ videoStudioRouter.post(
 
       const videoAssets: Array<{ id: string; title: string; durationSec: number }> = [];
       for (const a of chosenVideosRaw) {
-        const fp = path.join(UPLOAD_DIR, path.basename(a.storageKey));
-        const info = await probeMediaFile(fp).catch(() => ({ durationSec: a.durationSec || 15 }));
+        let dur = a.durationSec || 0;
+        if (!dur) {
+          try {
+            const mat = await materializeMediaToTempFile({
+              storageBackend: a.storageBackend,
+              storageKey: a.storageKey,
+              fileName: a.fileName,
+            });
+            try {
+              const info = await probeMediaFile(mat.filePath).catch(() => ({ durationSec: 15 }));
+              dur = info.durationSec || 15;
+            } finally {
+              mat.cleanup();
+            }
+          } catch {
+            dur = 15;
+          }
+        }
         videoAssets.push({
           id: a.id,
           title: a.title,
-          durationSec: info.durationSec || a.durationSec || 15,
+          durationSec: dur || 15,
         });
       }
 

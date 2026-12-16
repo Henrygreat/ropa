@@ -168,6 +168,27 @@ export const ContentBankAndTiers: React.FC<ContentBankAndTiersProps> = ({
     }
   };
 
+  const handleReplaceMissing = async (assetId: string, e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploading(true);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      await apiRequest(`/api/workspaces/${workspace.id}/assets/${assetId}/replace`, {
+        method: 'POST',
+        body: fd,
+      });
+      onNotify(`Replaced missing file with "${file.name}" in persistent storage.`);
+      await onRefreshAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Replacement upload failed.');
+    } finally {
+      setUploading(false);
+      e.target.value = '';
+    }
+  };
+
   const handleToggleApproval = async (assetId: string, current: boolean) => {
     try {
       await apiRequest(`/api/workspaces/${workspace.id}/assets/${assetId}/approval`, {
@@ -236,7 +257,7 @@ export const ContentBankAndTiers: React.FC<ContentBankAndTiersProps> = ({
               {workspace.name} — Content Bank ({assets.length})
             </h2>
             <p className="text-xs text-zinc-400 mt-0.5">
-              Files are stored on server disk outside Git and served exclusively to authenticated members of this workspace.
+              Files are stored in private persistent object storage (Cloudflare R2 when configured) and served exclusively to authenticated members of this workspace.
             </p>
           </div>
 
@@ -292,9 +313,30 @@ export const ContentBankAndTiers: React.FC<ContentBankAndTiersProps> = ({
                     </span>
                   </div>
                   <div className="p-4 space-y-1.5">
-                    <h3 className="text-sm font-bold text-white truncate">{asset.title}</h3>
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-sm font-bold text-white truncate">{asset.title}</h3>
+                      {asset.storageBackend && (
+                        <span className="px-1.5 py-0.5 rounded bg-[#21212D] border border-[#303042] text-[9px] font-mono font-bold text-zinc-300 shrink-0">
+                          {asset.storageBackend === 'R2' ? 'R2 Private' : 'Local'}
+                        </span>
+                      )}
+                    </div>
+                    {asset.storageStatus === 'MISSING_REPLACEMENT_REQUIRED' && (
+                      <div className="rounded-xl bg-rose-500/15 border border-rose-500/40 px-2.5 py-2 text-[11px] text-rose-200 flex items-center justify-between gap-2">
+                        <span className="font-bold">File missing — replace required</span>
+                        <label className="cursor-pointer px-2 py-1 rounded-lg bg-rose-500 text-white text-[10px] font-extrabold shrink-0">
+                          Replace File
+                          <input
+                            type="file"
+                            accept="image/*,video/*,audio/*,application/pdf"
+                            onChange={(e) => handleReplaceMissing(asset.id, e)}
+                            className="hidden"
+                          />
+                        </label>
+                      </div>
+                    )}
                     <p className="text-xs text-zinc-400">{asset.notes}</p>
-                    <p className="text-[11px] font-mono text-zinc-500">
+                    <p className="text-[11px] font-mono text-zinc-500 truncate">
                       {asset.aspectRatio} · {asset.fileName}
                     </p>
                   </div>

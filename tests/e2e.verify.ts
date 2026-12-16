@@ -2308,6 +2308,305 @@ async function main() {
           // ignore
         }
       }
+
+      // T12: Cloudflare R2 Persistent Storage E2E (Private Bucket, JPEG Upload, Content Bank Open,
+      // Simulated Redeploy with Wiped Local Disk, Publishing Worker Short-Lived Presigned Read & Local-to-R2 Migration)
+      const httpMod = await import('node:http');
+      const { migrateLocalAssetsToR2 } = await import('../server/scripts/migrateMediaToR2.js');
+
+      const r2Store = new Map<string, { body: Buffer; contentType: string }>();
+      const r2Server = httpMod.createServer((req, res) => {
+        const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+        const keyPath = decodeURIComponent(parsedUrl.pathname.replace(/^\/+/, ''));
+        const hasSigV4Header = Boolean(req.headers.authorization?.includes('AWS4-HMAC-SHA256'));
+        const hasPresignedQuery =
+          Boolean(parsedUrl.searchParams.get('X-Amz-Signature')) &&
+          Boolean(parsedUrl.searchParams.get('X-Amz-Expires'));
+
+        // Enforce private bucket strictly: reject anonymous unsigned reads/writes with 403!
+        if (!hasSigV4Header && !hasPresignedQuery) {
+          res.writeHead(403, { 'Content-Type': 'application/xml' });
+          res.end('<Error><Code>AccessDenied</Code></Error>');
+          return;
+        }
+
+        if (req.method === 'PUT') {
+          const chunks: Buffer[] = [];
+          req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          req.on('end', () => {
+            const body = Buffer.concat(chunks);
+            r2Store.set(keyPath, {
+              body,
+              contentType: String(req.headers['content-type'] || 'application/octet-stream'),
+            });
+            res.writeHead(200, { ETag: '"test-etag"' });
+            res.end();
+          });
+          return;
+        }
+
+        if (req.method === 'HEAD') {
+          const item = r2Store.get(keyPath);
+          if (!item) {
+            res.writeHead(404);
+            res.end();
+            return;
+          }
+          res.writeHead(200, {
+            'Content-Type': item.contentType,
+            'Content-Length': String(item.body.length),
+          });
+          res.end();
+          return;
+        }
+
+        if (req.method === 'GET') {
+          const item = r2Store.get(keyPath);
+          if (!item) {
+            res.writeHead(404, { 'Content-Type': 'application/xml' });
+            res.end('<Error><Code>NoSuchKey</Code></Error>');
+            return;
+          }
+          const respCt = parsedUrl.searchParams.get('response-content-type') || item.contentType;
+          res.writeHead(200, {
+            'Content-Type': respCt,
+            'Content-Length': String(item.body.length),
+          });
+          res.end(item.body);
+          return;
+        }
+
+        res.writeHead(405);
+        res.end();
+      });
+
+      await new Promise<void>((resolve) => r2Server.listen(0, '127.0.0.1', () => resolve()));
+      const r2Addr = r2Server.address() as { port: number };
+      const r2Endpoint = `http://127.0.0.1:${r2Addr.port}`;
+
+      const prevR2Env = {
+        STORAGE_BACKEND: process.env.STORAGE_BACKEND,
+        R2_ENDPOINT: process.env.R2_ENDPOINT,
+        R2_BUCKET: process.env.R2_BUCKET,
+        R2_ACCESS_KEY_ID: process.env.R2_ACCESS_KEY_ID,
+        R2_SECRET_ACCESS_KEY: process.env.R2_SECRET_ACCESS_KEY,
+        R2_REGION: process.env.R2_REGION,
+      };
+
+      process.env.STORAGE_BACKEND = 'r2';
+      process.env.R2_ENDPOINT = r2Endpoint;
+      process.env.R2_BUCKET = 'rupa-media-private';
+      process.env.R2_ACCESS_KEY_ID = 'test-r2-access-key';
+      process.env.R2_SECRET_ACCESS_KEY = 'test-r2-secret-key';
+      process.env.R2_REGION = 'auto';
+
+      let redeployedServer: ReturnType<import('express').Express['listen']> | null = null;
+      try {
+        // 12A. Upload a real JPEG to LoveWorld Telford Content Bank -> stored in private R2
+        const jpegBytes = await sharpModule({
+          create: { width: 120, height: 150, channels: 3, background: { r: 238, g: 66, b: 22 } },
+        })
+          .jpeg({ quality: 92 })
+          .toBuffer();
+        const jpegSha256 = cryptoMod.createHash('sha256').update(jpegBytes).digest('hex');
+
+        const r2Fd = new FormData();
+        r2Fd.append('file', new Blob([jpegBytes], { type: 'image/jpeg' }), 'sunday-flyer-r2.jpg');
+        r2Fd.append('title', 'R2 Persistent Sunday JPEG');
+        const r2Upload = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/assets`, undefined, {
+          formData: r2Fd,
+        });
+        assert.equal(r2Upload.status, 201);
+        const r2Asset = r2Upload.json.asset;
+        assert.equal(r2Asset.storageBackend, 'R2');
+        assert.equal(r2Asset.storageStatus, 'AVAILABLE');
+        assert.ok(r2Asset.storageKey.startsWith(`workspaces/${lwWs.id}/content-bank/`));
+
+        // Verify bucket is genuinely private (anonymous GET returns 403)
+        const anonR2 = await fetch(`${r2Endpoint}/rupa-media-private/${r2Asset.storageKey}`);
+        assert.equal(anonR2.status, 403);
+
+        // 12B. Open JPEG in Content Bank (authorized member=200 exact bytes; non-member=403)
+        const cbOpen1 = await fetch(`${baseUrl}/api/media/${r2Asset.id}/file`, {
+          headers: { Cookie: adminJar.header() },
+        });
+        assert.equal(cbOpen1.status, 200);
+        assert.equal(cbOpen1.headers.get('content-type'), 'image/jpeg');
+        const open1Sha = cryptoMod.createHash('sha256').update(Buffer.from(await cbOpen1.arrayBuffer())).digest('hex');
+        assert.equal(open1Sha, jpegSha256);
+
+        const cbCrossTenant = await fetch(`${baseUrl}/api/media/${r2Asset.id}/file`, {
+          headers: { Cookie: reviewerJar.header() },
+        });
+        assert.equal(cbCrossTenant.status, 403);
+
+        // 12C. Simulate container REDEPLOY: wipe ephemeral local UPLOAD_DIR & start brand-new Express server!
+        fs.rmSync(TEST_UPLOAD_DIR, { recursive: true, force: true });
+        fs.mkdirSync(TEST_UPLOAD_DIR, { recursive: true });
+
+        const freshApp = createApp();
+        redeployedServer = await new Promise<ReturnType<typeof freshApp.listen>>((resolve) => {
+          const s = freshApp.listen(0, '127.0.0.1', () => resolve(s));
+        });
+        const redeployedPort = (redeployedServer.address() as { port: number }).port;
+        const redeployedUrl = `http://127.0.0.1:${redeployedPort}`;
+
+        // Verify /api/readyz reports active R2 storage cleanly without leaking keys
+        const readyAfterRedeploy = await reqJson(redeployedUrl, null, 'GET', '/api/readyz');
+        assert.equal(readyAfterRedeploy.status, 200);
+        assert.equal(readyAfterRedeploy.json.storage.activeBackend, 'R2');
+        assert.equal(readyAfterRedeploy.json.storage.bucket, 'rupa-media-private');
+        assert.ok(!JSON.stringify(readyAfterRedeploy.json).includes('test-r2-secret-key'));
+
+        // Open the exact same JPEG again after redeploy!
+        const cbOpenAfterRedeploy = await fetch(`${redeployedUrl}/api/media/${r2Asset.id}/file`, {
+          headers: { Cookie: adminJar.header() },
+        });
+        assert.equal(cbOpenAfterRedeploy.status, 200);
+        assert.equal(cbOpenAfterRedeploy.headers.get('content-type'), 'image/jpeg');
+        const open2Sha = cryptoMod
+          .createHash('sha256')
+          .update(Buffer.from(await cbOpenAfterRedeploy.arrayBuffer()))
+          .digest('hex');
+        assert.equal(open2Sha, jpegSha256);
+
+        // 12D. Confirm Publishing Worker reads the same R2 JPEG & issues a short-lived presigned R2 URL to Meta!
+        const r2Camp = await reqJson(redeployedUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/campaigns`, {
+          title: 'R2 Redeploy Persistence Publish Check',
+          coreIdea: 'Verify worker reads persistent R2 JPEG after redeploy.',
+          variants: [
+            {
+              accountId: lwIgConnectedTest.id,
+              platformId: 'INSTAGRAM',
+              formatId: 'ig_carousel',
+              headline: 'R2 Persistent Flyer Post',
+              caption: 'Uploaded before redeploy, read from Cloudflare R2 by worker!',
+              hashtags: ['#LoveWorldTelford'],
+              assetIds: [r2Asset.id],
+              scheduledFor: new Date(Date.now() - 30_000).toISOString(),
+              submitForApproval: true,
+            },
+          ],
+        });
+        assert.equal(r2Camp.status, 201);
+        const r2VarId = r2Camp.json.variants[0].id;
+        await reqJson(redeployedUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/variants/${r2VarId}/approve`);
+        const r2Queue = await reqJson(redeployedUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/variants/${r2VarId}/queue`);
+        assert.equal(r2Queue.status, 201);
+
+        let presignedR2ReadVerified = false;
+        setWorkerFetchForTests(async (input, init) => {
+          const u = String(input);
+          const bodyParams = new URLSearchParams(init?.body ? init.body.toString() : '');
+          if (u.includes('/17841400000999999/media') && !u.includes('media_publish')) {
+            const imgUrl = bodyParams.get('image_url') || '';
+            assert.ok(imgUrl.startsWith(`${r2Endpoint}/rupa-media-private/`), `Expected direct presigned R2 URL, got ${imgUrl}`);
+            assert.ok(imgUrl.includes('X-Amz-Signature='), 'Presigned R2 URL must include X-Amz-Signature');
+            assert.ok(imgUrl.includes('X-Amz-Expires=900'), 'Presigned R2 URL must be short-lived (900s)');
+            const dl = await fetch(imgUrl);
+            assert.equal(dl.status, 200);
+            assert.equal(dl.headers.get('content-type'), 'image/jpeg');
+            const dlSha = cryptoMod.createHash('sha256').update(Buffer.from(await dl.arrayBuffer())).digest('hex');
+            assert.equal(dlSha, jpegSha256);
+            presignedR2ReadVerified = true;
+            return mockJson({ id: 'ig_r2_container_1' });
+          }
+          if (u.includes('/ig_r2_container_1?fields=status_code')) {
+            return mockJson({ status_code: 'FINISHED' });
+          }
+          if (u.includes('/17841400000999999/media_publish')) {
+            return mockJson({ id: 'ig_r2_media_1' });
+          }
+          if (u.includes('/ig_r2_media_1?fields=id,permalink')) {
+            return mockJson({ id: 'ig_r2_media_1', permalink: 'https://www.instagram.com/p/C_r2_verified/' });
+          }
+          throw new Error(`Unexpected R2 worker fetch URL: ${u}`);
+        });
+
+        await runSinglePollCycle(prisma, 'test-worker-r2', dispatchToLiveProvider);
+        assert.equal(presignedR2ReadVerified, true);
+        const r2Published = await prisma.channelVariant.findUnique({ where: { id: r2VarId } });
+        assert.equal(r2Published?.status, 'PUBLISHED_AUTO');
+        assert.equal(r2Published?.externalPostUrl, 'https://www.instagram.com/p/C_r2_verified/');
+
+        // 12E. Verify Local-to-R2 Migration: migrates readable local files & flags missing files for replacement!
+        fs.writeFileSync(path.join(TEST_UPLOAD_DIR, 'legacy-readable.jpg'), jpegBytes);
+        const legacyReadable = await prisma.contentAsset.create({
+          data: {
+            workspaceId: lwWs.id,
+            title: 'Legacy Readable Local Flyer',
+            mediaType: 'IMAGE',
+            aspectRatio: '4:5',
+            resolution: '120x150',
+            storageBackend: 'LOCAL',
+            storageKey: 'legacy-readable.jpg',
+            storageStatus: 'AVAILABLE',
+            fileName: 'legacy-readable.jpg',
+            mimeType: 'image/jpeg',
+            sizeBytes: jpegBytes.length,
+            tags: ['IMAGE'],
+          },
+        });
+        const legacyMissing = await prisma.contentAsset.create({
+          data: {
+            workspaceId: lwWs.id,
+            title: 'Legacy Missing Local Flyer',
+            mediaType: 'IMAGE',
+            aspectRatio: '4:5',
+            resolution: '120x150',
+            storageBackend: 'LOCAL',
+            storageKey: 'gone-after-redeploy.jpg',
+            storageStatus: 'AVAILABLE',
+            fileName: 'gone-after-redeploy.jpg',
+            mimeType: 'image/jpeg',
+            sizeBytes: 1234,
+            tags: ['IMAGE'],
+          },
+        });
+
+        const migReport = await migrateLocalAssetsToR2(prisma);
+        assert.ok(migReport.migratedToR2 >= 1);
+        assert.ok(migReport.flaggedMissing >= 1);
+
+        const afterMigReadable = await prisma.contentAsset.findUnique({ where: { id: legacyReadable.id } });
+        assert.equal(afterMigReadable?.storageBackend, 'R2');
+        assert.equal(afterMigReadable?.storageStatus, 'AVAILABLE');
+
+        const afterMigMissing = await prisma.contentAsset.findUnique({ where: { id: legacyMissing.id } });
+        assert.equal(afterMigMissing?.storageStatus, 'MISSING_REPLACEMENT_REQUIRED');
+
+        // Replace missing file in place -> restores AVAILABLE in R2!
+        const replaceFd = new FormData();
+        replaceFd.append('file', new Blob([jpegBytes], { type: 'image/jpeg' }), 'replaced-flyer.jpg');
+        const replaceRes = await reqJson(
+          redeployedUrl,
+          adminJar,
+          'POST',
+          `/api/workspaces/${lwWs.id}/assets/${legacyMissing.id}/replace`,
+          undefined,
+          { formData: replaceFd }
+        );
+        assert.equal(replaceRes.status, 200);
+        assert.equal(replaceRes.json.asset.storageBackend, 'R2');
+        assert.equal(replaceRes.json.asset.storageStatus, 'AVAILABLE');
+
+        pass(
+          'Cloudflare R2 Persistent Storage E2E (Private Bucket, JPEG Upload, Redeploy Survival, Presigned Worker Read & Local Migration)',
+          'JPEG stored in private R2 (anon=403, cross-workspace=403), survived wiped local disk + fresh server redeploy with identical SHA-256, worker minted short-lived presigned R2 URL (X-Amz-Expires=900) & published IG post, migration moved readable local file to R2 & flagged missing file MISSING_REPLACEMENT_REQUIRED -> restored via /replace'
+        );
+      } finally {
+        if (redeployedServer) {
+          if (typeof (redeployedServer as any).closeAllConnections === 'function') {
+            (redeployedServer as any).closeAllConnections();
+          }
+          await new Promise<void>((resolve) => redeployedServer!.close(() => resolve()));
+        }
+        await new Promise<void>((resolve) => r2Server.close(() => resolve()));
+        for (const [k, v] of Object.entries(prevR2Env)) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+      }
     } finally {
       setWorkerFetchForTests(null);
       if (prevAppUrl === undefined) delete process.env.APP_URL;

@@ -11,6 +11,7 @@ import { workspacesAndContentRouter } from './routes/workspacesAndContent.js';
 import { channelsAndOAuthRouter } from './routes/channelsAndOAuth.js';
 import { studioRouter } from './routes/studio.js';
 import { videoStudioRouter } from './routes/videoStudio.js';
+import { getStorageRuntimeStatus } from './mediaStorage.js';
 import { startEmbeddedWorkerLoop } from '../worker/index.js';
 import { startEmbeddedVideoWorkerLoop } from '../worker/videoWorker.js';
 
@@ -66,6 +67,7 @@ export function createApp() {
         database: 'connected',
         commitSha: getDeployedCommitSha(),
         embeddedWorkerEnabled: process.env.ENABLE_EMBEDDED_WORKER === 'true',
+        storage: getStorageRuntimeStatus(),
         worker: latestWorker
           ? {
               workerId: latestWorker.workerId,

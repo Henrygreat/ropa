@@ -8,6 +8,10 @@ import { promisify } from 'node:util';
 import { PrismaClient, VideoRenderJob } from '@prisma/client';
 import sharp from 'sharp';
 import {
+  materializeMediaToTempFile,
+  putMediaObject,
+} from '../server/mediaStorage.js';
+import {
   computeEdlTotalDurationSec,
   probeMediaFile,
   resolveFfmpegBinaries,
@@ -24,7 +28,6 @@ const VIDEO_WORKER_ID =
   process.env.VIDEO_WORKER_ID || `rupa-video-worker-${os.hostname()}-${process.pid}`;
 const POLL_INTERVAL_MS = Number(process.env.VIDEO_WORKER_POLL_INTERVAL_MS || 5000);
 const HEALTH_PORT = Number(process.env.VIDEO_WORKER_HEALTH_PORT || 8091);
-const UPLOAD_DIR = path.resolve(process.env.UPLOAD_DIR || './storage/uploads');
 
 let lastPollAt: Date | null = null;
 let lastSuccessAt: Date | null = null;
@@ -344,109 +347,189 @@ export async function renderClaimedVideoJob(
       where: { workspaceId: project.workspaceId, id: { in: allReferencedIds } },
     });
     const assetMap = new Map(workspaceAssets.map((a) => [a.id, a]));
-    for (const id of allReferencedIds) {
-      if (!assetMap.has(id)) {
-        throw new Error(`Referenced media asset (${id}) not found in this workspace.`);
+    const materializedPaths = new Map<string, string>();
+    const cleanups: Array<() => void> = [];
+
+    try {
+      for (const id of allReferencedIds) {
+        const asset = assetMap.get(id);
+        if (!asset) {
+          throw new Error(`Referenced media asset (${id}) not found in this workspace.`);
+        }
+        try {
+          const mat = await materializeMediaToTempFile({
+            storageBackend: asset.storageBackend,
+            storageKey: asset.storageKey,
+            fileName: asset.fileName,
+          });
+          materializedPaths.set(id, mat.filePath);
+          cleanups.push(mat.cleanup);
+        } catch (err) {
+          await db.contentAsset
+            .update({
+              where: { id: asset.id },
+              data: { storageStatus: 'MISSING_REPLACEMENT_REQUIRED' },
+            })
+            .catch(() => {});
+          throw new Error(
+            `Source media file "${asset.fileName}" is missing from ${asset.storageBackend} storage and has been flagged for replacement.`
+          );
+        }
       }
-      const fullPath = path.join(UPLOAD_DIR, path.basename(assetMap.get(id)!.storageKey));
-      if (!fs.existsSync(fullPath)) {
-        throw new Error(
-          `Source media file "${assetMap.get(id)!.fileName}" is missing from UPLOAD_DIR (${UPLOAD_DIR}).`
-        );
-      }
-    }
 
-    await updateProgress(db, job.id, 25, 'Rendering branded title, captions & closing card overlays');
+      await updateProgress(db, job.id, 25, 'Rendering branded title, captions & closing card overlays');
 
-    // Step 1: Conform every timeline clip into a uniform 9:16 vertical segment (preserving identity/aspect ratio!)
-    const segmentPaths: string[] = [];
-    for (let i = 0; i < edl.clips.length; i += 1) {
-      const clip = edl.clips[i];
-      const asset = assetMap.get(clip.assetId)!;
-      const srcPath = path.join(UPLOAD_DIR, path.basename(asset.storageKey));
-      const segOut = path.join(tmpDir, `seg_${String(i).padStart(2, '0')}.mp4`);
-      const clipDur = Math.max(0.5, Number((clip.trimEndSec - clip.trimStartSec).toFixed(2)));
-      const zoom = Math.max(1, Math.min(1.6, Number(clip.zoom || 1)));
-      const scaleW = Math.round(outW * zoom);
-      const scaleH = Math.round(outH * zoom);
-      const cropXFrac = Math.max(0, Math.min(1, Number(clip.cropX ?? 50) / 100));
-      const cropYFrac = Math.max(0, Math.min(1, Number(clip.cropY ?? 50) / 100));
-      const vf = `scale=${scaleW}:${scaleH}:force_original_aspect_ratio=increase,crop=${outW}:${outH}:(iw-${outW})*${cropXFrac.toFixed(
-        3
-      )}:(ih-${outH})*${cropYFrac.toFixed(3)},fps=${fps},setsar=1,format=yuv420p`;
+      // Step 1: Conform every timeline clip into a uniform 9:16 vertical segment (preserving identity/aspect ratio!)
+      const segmentPaths: string[] = [];
+      for (let i = 0; i < edl.clips.length; i += 1) {
+        const clip = edl.clips[i];
+        const asset = assetMap.get(clip.assetId)!;
+        const srcPath = materializedPaths.get(clip.assetId)!;
+        const segOut = path.join(tmpDir, `seg_${String(i).padStart(2, '0')}.mp4`);
+        const clipDur = Math.max(0.5, Number((clip.trimEndSec - clip.trimStartSec).toFixed(2)));
+        const zoom = Math.max(1, Math.min(1.6, Number(clip.zoom || 1)));
+        const scaleW = Math.round(outW * zoom);
+        const scaleH = Math.round(outH * zoom);
+        const cropXFrac = Math.max(0, Math.min(1, Number(clip.cropX ?? 50) / 100));
+        const cropYFrac = Math.max(0, Math.min(1, Number(clip.cropY ?? 50) / 100));
+        const vf = `scale=${scaleW}:${scaleH}:force_original_aspect_ratio=increase,crop=${outW}:${outH}:(iw-${outW})*${cropXFrac.toFixed(
+          3
+        )}:(ih-${outH})*${cropYFrac.toFixed(3)},fps=${fps},setsar=1,format=yuv420p`;
 
-      if (clip.kind === 'image' || asset.mediaType === 'IMAGE') {
-        await execFileAsync(ffmpegPath, [
-          '-y',
-          '-loop',
-          '1',
-          '-t',
-          String(clipDur),
-          '-i',
-          srcPath,
-          '-f',
-          'lavfi',
-          '-t',
-          String(clipDur),
-          '-i',
-          'anullsrc=channel_layout=stereo:sample_rate=44100',
-          '-vf',
-          vf,
-          '-c:v',
-          'libx264',
-          '-preset',
-          'veryfast',
-          '-crf',
-          '23',
-          '-c:a',
-          'aac',
-          '-b:a',
-          '128k',
-          '-ar',
-          '44100',
-          '-ac',
-          '2',
-          '-shortest',
-          segOut,
-        ]);
-      } else {
-        const info = await probeMediaFile(srcPath).catch(() => ({ hasAudio: false, durationSec: clipDur }));
-        const useAudio = info.hasAudio && !clip.muteOriginalAudio;
-        const speechDb = Math.max(-12, Math.min(6, Number(edl.audio?.speechGainDb ?? 0)));
-        const args = [
-          '-y',
-          '-ss',
-          String(Math.max(0, clip.trimStartSec)),
-          '-t',
-          String(clipDur),
-          '-i',
-          srcPath,
-        ];
-        if (!useAudio) {
-          args.push(
+        if (clip.kind === 'image' || asset.mediaType === 'IMAGE') {
+          await execFileAsync(ffmpegPath, [
+            '-y',
+            '-loop',
+            '1',
+            '-t',
+            String(clipDur),
+            '-i',
+            srcPath,
             '-f',
             'lavfi',
             '-t',
             String(clipDur),
             '-i',
             'anullsrc=channel_layout=stereo:sample_rate=44100',
-            '-map',
-            '0:v:0',
-            '-map',
-            '1:a:0'
-          );
+            '-vf',
+            vf,
+            '-c:v',
+            'libx264',
+            '-preset',
+            'veryfast',
+            '-crf',
+            '23',
+            '-c:a',
+            'aac',
+            '-b:a',
+            '128k',
+            '-ar',
+            '44100',
+            '-ac',
+            '2',
+            '-shortest',
+            segOut,
+          ]);
         } else {
-          args.push('-map', '0:v:0', '-map', '0:a:0', '-af', `volume=${speechDb}dB`);
+          const info = await probeMediaFile(srcPath).catch(() => ({ hasAudio: false, durationSec: clipDur }));
+          const useAudio = info.hasAudio && !clip.muteOriginalAudio;
+          const speechDb = Math.max(-12, Math.min(6, Number(edl.audio?.speechGainDb ?? 0)));
+          const args = [
+            '-y',
+            '-ss',
+            String(Math.max(0, clip.trimStartSec)),
+            '-t',
+            String(clipDur),
+            '-i',
+            srcPath,
+          ];
+          if (!useAudio) {
+            args.push(
+              '-f',
+              'lavfi',
+              '-t',
+              String(clipDur),
+              '-i',
+              'anullsrc=channel_layout=stereo:sample_rate=44100',
+              '-map',
+              '0:v:0',
+              '-map',
+              '1:a:0'
+            );
+          } else {
+            args.push('-map', '0:v:0', '-map', '0:a:0', '-af', `volume=${speechDb}dB`);
+          }
+          args.push(
+            '-vf',
+            vf,
+            '-c:v',
+            'libx264',
+            '-preset',
+            'veryfast',
+            '-crf',
+            '23',
+            '-c:a',
+            'aac',
+            '-b:a',
+            '128k',
+            '-ar',
+            '44100',
+            '-ac',
+            '2',
+            '-shortest',
+            segOut
+          );
+          await execFileAsync(ffmpegPath, args);
         }
-        args.push(
+        segmentPaths.push(segOut);
+      }
+
+      // Step 2: Render Closing CTA Card (either generated branded card OR user-selected graphic/flyer!)
+      if (edl.closingCard?.enabled) {
+        const closingPng = path.join(tmpDir, 'closing_card.png');
+        const customCardPath =
+          edl.closingCard.mode === 'custom_graphic' && edl.closingCard.customCardAssetId
+            ? materializedPaths.get(edl.closingCard.customCardAssetId) || null
+            : null;
+        const logoPath =
+          edl.logoOverlay?.assetId && materializedPaths.has(edl.logoOverlay.assetId)
+            ? materializedPaths.get(edl.logoOverlay.assetId) || null
+            : null;
+
+        await renderClosingCardPng({
+          outPath: closingPng,
+          closingCard: edl.closingCard,
+          width: outW,
+          height: outH,
+          secondaryColor: edl.secondaryColor,
+          customCardPath,
+          logoPath,
+        });
+
+        const closingDur = Math.max(1.5, Number(edl.closingCard.durationSec || 4));
+        const closingSeg = path.join(tmpDir, 'seg_closing.mp4');
+        await execFileAsync(ffmpegPath, [
+          '-y',
+          '-loop',
+          '1',
+          '-t',
+          String(closingDur),
+          '-i',
+          closingPng,
+          '-f',
+          'lavfi',
+          '-t',
+          String(closingDur),
+          '-i',
+          'anullsrc=channel_layout=stereo:sample_rate=44100',
           '-vf',
-          vf,
+          `fps=${fps},setsar=1,format=yuv420p`,
           '-c:v',
           'libx264',
           '-preset',
           'veryfast',
           '-crf',
-          '23',
+          '22',
           '-c:a',
           'aac',
           '-b:a',
@@ -456,62 +539,150 @@ export async function renderClaimedVideoJob(
           '-ac',
           '2',
           '-shortest',
-          segOut
-        );
-        await execFileAsync(ffmpegPath, args);
+          closingSeg,
+        ]);
+        segmentPaths.push(closingSeg);
       }
-      segmentPaths.push(segOut);
-    }
 
-    // Step 2: Render Closing CTA Card (either generated branded card OR user-selected graphic/flyer!)
-    if (edl.closingCard?.enabled) {
-      const closingPng = path.join(tmpDir, 'closing_card.png');
-      const customCardPath =
-        edl.closingCard.mode === 'custom_graphic' && edl.closingCard.customCardAssetId
-          ? path.join(
-              UPLOAD_DIR,
-              path.basename(assetMap.get(edl.closingCard.customCardAssetId)!.storageKey)
-            )
-          : null;
-      const logoPath =
-        edl.logoOverlay?.assetId && assetMap.has(edl.logoOverlay.assetId)
-          ? path.join(UPLOAD_DIR, path.basename(assetMap.get(edl.logoOverlay.assetId)!.storageKey))
-          : null;
+      await updateProgress(db, job.id, 55, 'Concatenating timeline cuts into continuous sequence');
 
-      await renderClosingCardPng({
-        outPath: closingPng,
-        closingCard: edl.closingCard,
-        width: outW,
-        height: outH,
-        secondaryColor: edl.secondaryColor,
-        customCardPath,
-        logoPath,
-      });
-
-      const closingDur = Math.max(1.5, Number(edl.closingCard.durationSec || 4));
-      const closingSeg = path.join(tmpDir, 'seg_closing.mp4');
+      // Step 3: Concatenate conformed segments
+      const concatListPath = path.join(tmpDir, 'concat.txt');
+      fs.writeFileSync(
+        concatListPath,
+        segmentPaths.map((p) => `file '${p.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`).join('\n'),
+        'utf8'
+      );
+      const baseConcatMp4 = path.join(tmpDir, 'base_concat.mp4');
       await execFileAsync(ffmpegPath, [
         '-y',
-        '-loop',
-        '1',
-        '-t',
-        String(closingDur),
-        '-i',
-        closingPng,
         '-f',
-        'lavfi',
-        '-t',
-        String(closingDur),
+        'concat',
+        '-safe',
+        '0',
         '-i',
-        'anullsrc=channel_layout=stereo:sample_rate=44100',
-        '-vf',
-        `fps=${fps},setsar=1,format=yuv420p`,
+        concatListPath,
+        '-c',
+        'copy',
+        baseConcatMp4,
+      ]);
+
+      await updateProgress(
+        db,
+        job.id,
+        75,
+        'Compositing branded title, readable captions, logo & balanced music audio'
+      );
+
+      // Step 4: Composite opening title, captions, workspace logo & optional ducked background music
+      const extraInputs: string[] = ['-i', baseConcatMp4];
+      const filterSteps: string[] = [];
+      let currentVideoLabel = '[0:v]';
+      let nextInputIdx = 1;
+
+      if (edl.openingTitle?.enabled && edl.openingTitle.headline.trim()) {
+        const titlePng = path.join(tmpDir, 'opening_title.png');
+        await renderOpeningTitlePng(
+          titlePng,
+          edl.openingTitle,
+          outW,
+          outH,
+          edl.primaryColor,
+          edl.secondaryColor
+        );
+        extraInputs.push('-i', titlePng);
+        const start = Math.max(0, Number(edl.openingTitle.startSec || 0));
+        const end = start + Math.max(1, Number(edl.openingTitle.durationSec || 3));
+        const outLbl = `[v_t${nextInputIdx}]`;
+        filterSteps.push(
+          `${currentVideoLabel}[${nextInputIdx}:v]overlay=0:0:enable='between(t,${start.toFixed(
+            2
+          )},${end.toFixed(2)})'${outLbl}`
+        );
+        currentVideoLabel = outLbl;
+        nextInputIdx += 1;
+      }
+
+      for (let cIdx = 0; cIdx < (edl.captions || []).length; cIdx += 1) {
+        const cap = edl.captions[cIdx];
+        if (!cap.text.trim()) continue;
+        const capPng = path.join(tmpDir, `caption_${cIdx}.png`);
+        await renderCaptionOverlayPng(capPng, cap, outW, outH, edl.secondaryColor || '#F5C518');
+        extraInputs.push('-i', capPng);
+        const outLbl = `[v_c${nextInputIdx}]`;
+        filterSteps.push(
+          `${currentVideoLabel}[${nextInputIdx}:v]overlay=0:0:enable='between(t,${Number(
+            cap.startSec
+          ).toFixed(2)},${Number(cap.endSec).toFixed(2)})'${outLbl}`
+        );
+        currentVideoLabel = outLbl;
+        nextInputIdx += 1;
+      }
+
+      if (edl.logoOverlay?.enabled && edl.logoOverlay.assetId && materializedPaths.has(edl.logoOverlay.assetId)) {
+        const srcLogo = materializedPaths.get(edl.logoOverlay.assetId)!;
+        const scaledLogoPng = path.join(tmpDir, 'logo_watermark.png');
+        const logoSize = Math.round(outW * 0.13 * Math.max(0.6, Math.min(1.4, edl.logoOverlay.scale || 1)));
+        try {
+          await sharp(srcLogo)
+            .resize(logoSize, logoSize, { fit: 'inside', withoutEnlargement: true })
+            .png()
+            .toFile(scaledLogoPng);
+          extraInputs.push('-i', scaledLogoPng);
+          const padX = Math.round(outW * 0.08);
+          const padY = Math.round(outH * 0.08);
+          const xExpr = edl.logoOverlay.position === 'top_left' ? `${padX}` : `W-w-${padX}`;
+          const outLbl = `[v_logo]`;
+          filterSteps.push(`${currentVideoLabel}[${nextInputIdx}:v]overlay=${xExpr}:${padY}${outLbl}`);
+          currentVideoLabel = outLbl;
+          nextInputIdx += 1;
+        } catch {
+          // non-fatal
+        }
+      }
+
+      let audioMapArg = '0:a';
+      let hasLicensedMusic = false;
+      if (edl.audio?.musicAssetId && materializedPaths.has(edl.audio.musicAssetId)) {
+        const musicAsset = assetMap.get(edl.audio.musicAssetId)!;
+        const musicPath = materializedPaths.get(edl.audio.musicAssetId)!;
+        hasLicensedMusic = Boolean(musicAsset.hasLicensedAudio || musicAsset.approvedByEncif);
+        const totalDur = Math.max(1, computeEdlTotalDurationSec(edl));
+        extraInputs.push('-stream_loop', '-1', '-t', String(totalDur), '-i', musicPath);
+        const musicDb = Math.max(
+          -32,
+          Math.min(0, Number(edl.audio.musicGainDb ?? -16) - (edl.audio.duckMusicUnderSpeech ? 4 : 0))
+        );
+        filterSteps.push(
+          `[${nextInputIdx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${musicDb}dB[a_music]`,
+          `[0:a][a_music]amix=inputs=2:duration=first:dropout_transition=2[a_mix]`
+        );
+        audioMapArg = '[a_mix]';
+        nextInputIdx += 1;
+      }
+
+      await updateProgress(db, job.id, 90, 'Encoding final 9:16 H.264/AAC MP4 & uploading to persistent storage');
+
+      const safeSlug = project.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 36) || 'video-edit';
+      const displayFileName = `${safeSlug}-v${project.edlVersion}.mp4`;
+      const tempFinalMp4 = path.join(tmpDir, displayFileName);
+
+      const finalArgs = ['-y', ...extraInputs];
+      if (filterSteps.length > 0) {
+        finalArgs.push('-filter_complex', filterSteps.join(';'));
+        finalArgs.push('-map', currentVideoLabel, '-map', audioMapArg);
+      } else {
+        finalArgs.push('-map', '0:v', '-map', '0:a');
+      }
+      finalArgs.push(
         '-c:v',
         'libx264',
         '-preset',
         'veryfast',
         '-crf',
         '22',
+        '-pix_fmt',
+        'yuv420p',
         '-c:a',
         'aac',
         '-b:a',
@@ -520,225 +691,79 @@ export async function renderClaimedVideoJob(
         '44100',
         '-ac',
         '2',
-        '-shortest',
-        closingSeg,
-      ]);
-      segmentPaths.push(closingSeg);
-    }
-
-    await updateProgress(db, job.id, 55, 'Concatenating timeline cuts into continuous sequence');
-
-    // Step 3: Concatenate conformed segments
-    const concatListPath = path.join(tmpDir, 'concat.txt');
-    fs.writeFileSync(
-      concatListPath,
-      segmentPaths.map((p) => `file '${p.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`).join('\n'),
-      'utf8'
-    );
-    const baseConcatMp4 = path.join(tmpDir, 'base_concat.mp4');
-    await execFileAsync(ffmpegPath, [
-      '-y',
-      '-f',
-      'concat',
-      '-safe',
-      '0',
-      '-i',
-      concatListPath,
-      '-c',
-      'copy',
-      baseConcatMp4,
-    ]);
-
-    await updateProgress(
-      db,
-      job.id,
-      75,
-      'Compositing branded title, readable captions, logo & balanced music audio'
-    );
-
-    // Step 4: Composite opening title, captions, workspace logo & optional ducked background music
-    const extraInputs: string[] = ['-i', baseConcatMp4];
-    const filterSteps: string[] = [];
-    let currentVideoLabel = '[0:v]';
-    let nextInputIdx = 1;
-
-    // Opening title overlay
-    if (edl.openingTitle?.enabled && edl.openingTitle.headline.trim()) {
-      const titlePng = path.join(tmpDir, 'opening_title.png');
-      await renderOpeningTitlePng(
-        titlePng,
-        edl.openingTitle,
-        outW,
-        outH,
-        edl.primaryColor,
-        edl.secondaryColor
+        '-movflags',
+        '+faststart',
+        tempFinalMp4
       );
-      extraInputs.push('-i', titlePng);
-      const start = Math.max(0, Number(edl.openingTitle.startSec || 0));
-      const end = start + Math.max(1, Number(edl.openingTitle.durationSec || 3));
-      const outLbl = `[v_t${nextInputIdx}]`;
-      filterSteps.push(
-        `${currentVideoLabel}[${nextInputIdx}:v]overlay=0:0:enable='between(t,${start.toFixed(
-          2
-        )},${end.toFixed(2)})'${outLbl}`
-      );
-      currentVideoLabel = outLbl;
-      nextInputIdx += 1;
-    }
 
-    // Readable timestamped captions inside 9:16 safe area
-    for (let cIdx = 0; cIdx < (edl.captions || []).length; cIdx += 1) {
-      const cap = edl.captions[cIdx];
-      if (!cap.text.trim()) continue;
-      const capPng = path.join(tmpDir, `caption_${cIdx}.png`);
-      await renderCaptionOverlayPng(capPng, cap, outW, outH, edl.secondaryColor || '#F5C518');
-      extraInputs.push('-i', capPng);
-      const outLbl = `[v_c${nextInputIdx}]`;
-      filterSteps.push(
-        `${currentVideoLabel}[${nextInputIdx}:v]overlay=0:0:enable='between(t,${Number(
-          cap.startSec
-        ).toFixed(2)},${Number(cap.endSec).toFixed(2)})'${outLbl}`
-      );
-      currentVideoLabel = outLbl;
-      nextInputIdx += 1;
-    }
+      await execFileAsync(ffmpegPath, finalArgs);
 
-    // Workspace logo watermark inside safe area
-    if (edl.logoOverlay?.enabled && edl.logoOverlay.assetId && assetMap.has(edl.logoOverlay.assetId)) {
-      const srcLogo = path.join(UPLOAD_DIR, path.basename(assetMap.get(edl.logoOverlay.assetId)!.storageKey));
-      const scaledLogoPng = path.join(tmpDir, 'logo_watermark.png');
-      const logoSize = Math.round(outW * 0.13 * Math.max(0.6, Math.min(1.4, edl.logoOverlay.scale || 1)));
-      try {
-        await sharp(srcLogo)
-          .resize(logoSize, logoSize, { fit: 'inside', withoutEnlargement: true })
-          .png()
-          .toFile(scaledLogoPng);
-        extraInputs.push('-i', scaledLogoPng);
-        const padX = Math.round(outW * 0.08);
-        const padY = Math.round(outH * 0.08);
-        const xExpr = edl.logoOverlay.position === 'top_left' ? `${padX}` : `W-w-${padX}`;
-        const outLbl = `[v_logo]`;
-        filterSteps.push(`${currentVideoLabel}[${nextInputIdx}:v]overlay=${xExpr}:${padY}${outLbl}`);
-        currentVideoLabel = outLbl;
-        nextInputIdx += 1;
-      } catch {
-        // non-fatal if logo format unsupported
-      }
-    }
-
-    // Optional balanced background music track (ducked cleanly under speech)
-    let audioMapArg = '0:a';
-    let hasLicensedMusic = false;
-    if (edl.audio?.musicAssetId && assetMap.has(edl.audio.musicAssetId)) {
-      const musicAsset = assetMap.get(edl.audio.musicAssetId)!;
-      const musicPath = path.join(UPLOAD_DIR, path.basename(musicAsset.storageKey));
-      hasLicensedMusic = Boolean(musicAsset.hasLicensedAudio || musicAsset.approvedByEncif);
-      const totalDur = Math.max(1, computeEdlTotalDurationSec(edl));
-      extraInputs.push('-stream_loop', '-1', '-t', String(totalDur), '-i', musicPath);
-      const musicDb = Math.max(
-        -32,
-        Math.min(0, Number(edl.audio.musicGainDb ?? -16) - (edl.audio.duckMusicUnderSpeech ? 4 : 0))
-      );
-      filterSteps.push(
-        `[${nextInputIdx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${musicDb}dB[a_music]`,
-        `[0:a][a_music]amix=inputs=2:duration=first:dropout_transition=2[a_mix]`
-      );
-      audioMapArg = '[a_mix]';
-      nextInputIdx += 1;
-    }
-
-    await updateProgress(db, job.id, 90, 'Encoding final 9:16 H.264/AAC MP4 (+faststart)');
-
-    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-    const safeSlug = project.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 36) || 'video-edit';
-    const finalFileName = `${Date.now()}-${safeSlug}-v${project.edlVersion}.mp4`;
-    const finalOutputPath = path.join(UPLOAD_DIR, finalFileName);
-
-    const finalArgs = ['-y', ...extraInputs];
-    if (filterSteps.length > 0) {
-      finalArgs.push('-filter_complex', filterSteps.join(';'));
-      finalArgs.push('-map', currentVideoLabel, '-map', audioMapArg);
-    } else {
-      finalArgs.push('-map', '0:v', '-map', '0:a');
-    }
-    finalArgs.push(
-      '-c:v',
-      'libx264',
-      '-preset',
-      'veryfast',
-      '-crf',
-      '22',
-      '-pix_fmt',
-      'yuv420p',
-      '-c:a',
-      'aac',
-      '-b:a',
-      '128k',
-      '-ar',
-      '44100',
-      '-ac',
-      '2',
-      '-movflags',
-      '+faststart',
-      finalOutputPath
-    );
-
-    await execFileAsync(ffmpegPath, finalArgs);
-
-    const probedFinal = await probeMediaFile(finalOutputPath);
-    const stat = fs.statSync(finalOutputPath);
-
-    // Persist rendered MP4 as a brand-new ContentAsset (original uploaded assets remain untouched!)
-    const renderedAsset = await db.contentAsset.create({
-      data: {
+      const probedFinal = await probeMediaFile(tempFinalMp4);
+      const mp4Buffer = fs.readFileSync(tempFinalMp4);
+      const stored = await putMediaObject({
         workspaceId: project.workspaceId,
-        title: `${project.title} (Video Render v${project.edlVersion})`,
-        mediaType: 'VIDEO',
-        aspectRatio: '9:16',
-        resolution: `${probedFinal.width || outW}x${probedFinal.height || outH}`,
-        durationSec: Math.round(probedFinal.durationSec || computeEdlTotalDurationSec(edl)),
-        hasLicensedAudio: hasLicensedMusic || true,
-        storageKey: finalFileName,
-        fileName: `${safeSlug}-v${project.edlVersion}.mp4`,
-        mimeType: 'video/mp4',
-        sizeBytes: stat.size,
-        approvedByEncif: false,
-        tags: ['VIDEO', '9:16', 'VIDEO_STUDIO_RENDER', `edl_v${project.edlVersion}`],
-        notes: `Rendered from Video Studio project "${project.title}" (EDL v${project.edlVersion})`,
-      },
-    });
+        fileName: displayFileName,
+        buffer: mp4Buffer,
+        contentType: 'video/mp4',
+        prefix: 'video-renders',
+      });
 
-    const now = new Date();
-    await db.$transaction([
-      db.videoRenderJob.update({
-        where: { id: job.id },
+      // Persist rendered MP4 as a brand-new ContentAsset in R2 (or local storage)
+      const renderedAsset = await db.contentAsset.create({
         data: {
-          status: 'SUCCEEDED',
-          progressPct: 100,
-          stageLabel: 'Render complete (9:16 MP4 ready)',
-          outputAssetId: renderedAsset.id,
-          outputDurationSec: probedFinal.durationSec || computeEdlTotalDurationSec(edl),
-          outputWidth: probedFinal.width || outW,
-          outputHeight: probedFinal.height || outH,
-          outputSizeBytes: stat.size,
-          errorCode: null,
-          errorMessage: null,
-          completedAt: now,
-          lockedAt: null,
-          lockedBy: null,
+          workspaceId: project.workspaceId,
+          title: `${project.title} (Video Render v${project.edlVersion})`,
+          mediaType: 'VIDEO',
+          aspectRatio: '9:16',
+          resolution: `${probedFinal.width || outW}x${probedFinal.height || outH}`,
+          durationSec: Math.round(probedFinal.durationSec || computeEdlTotalDurationSec(edl)),
+          hasLicensedAudio: hasLicensedMusic || true,
+          storageBackend: stored.storageBackend,
+          storageKey: stored.storageKey,
+          storageStatus: 'AVAILABLE',
+          fileName: displayFileName,
+          mimeType: 'video/mp4',
+          sizeBytes: stored.sizeBytes,
+          approvedByEncif: false,
+          tags: ['VIDEO', '9:16', 'VIDEO_STUDIO_RENDER', `edl_v${project.edlVersion}`],
+          notes: `Rendered from Video Studio project "${project.title}" (EDL v${project.edlVersion})`,
         },
-      }),
-      db.videoStudioProject.update({
-        where: { id: project.id },
-        data: {
-          status: 'RENDERED',
-          latestRenderAssetId: renderedAsset.id,
-          latestRenderJobId: job.id,
-        },
-      }),
-    ]);
+      });
 
-    return { finalStatus: 'SUCCEEDED', outputAssetId: renderedAsset.id };
+      const now = new Date();
+      await db.$transaction([
+        db.videoRenderJob.update({
+          where: { id: job.id },
+          data: {
+            status: 'SUCCEEDED',
+            progressPct: 100,
+            stageLabel: `Render complete (9:16 MP4 stored in ${stored.storageBackend})`,
+            outputAssetId: renderedAsset.id,
+            outputDurationSec: probedFinal.durationSec || computeEdlTotalDurationSec(edl),
+            outputWidth: probedFinal.width || outW,
+            outputHeight: probedFinal.height || outH,
+            outputSizeBytes: stored.sizeBytes,
+            errorCode: null,
+            errorMessage: null,
+            completedAt: now,
+            lockedAt: null,
+            lockedBy: null,
+          },
+        }),
+        db.videoStudioProject.update({
+          where: { id: project.id },
+          data: {
+            status: 'RENDERED',
+            latestRenderAssetId: renderedAsset.id,
+            latestRenderJobId: job.id,
+          },
+        }),
+      ]);
+
+      return { finalStatus: 'SUCCEEDED', outputAssetId: renderedAsset.id };
+    } finally {
+      for (const fn of cleanups) fn();
+    }
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Video render failed unexpectedly.';
     await db.$transaction([

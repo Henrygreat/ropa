@@ -1,9 +1,10 @@
 import { ContentAsset, PlatformId } from '@prisma/client';
 import { validatePublicHttpsAppUrl } from './mediaSigning.js';
+import { isNativeJpegAsset } from './mediaStorage.js';
 
 export type DispatchAssetSummary = Pick<
   ContentAsset,
-  'id' | 'mediaType' | 'mimeType' | 'storageKey' | 'fileName'
+  'id' | 'mediaType' | 'mimeType' | 'storageBackend' | 'storageKey' | 'storageStatus' | 'fileName'
 >;
 
 export interface AutoPublishSupportResult {
@@ -13,6 +14,33 @@ export interface AutoPublishSupportResult {
   requiresSignedMediaUrl?: boolean;
   primaryImageAsset?: DispatchAssetSummary;
   primaryVideoAsset?: DispatchAssetSummary;
+}
+
+function checkAssetDeliveryReadiness(
+  asset: DispatchAssetSummary,
+  requireJpeg: boolean,
+  baseUrlOverride?: string
+): { ok: true } | { ok: false; code: string; reason: string } {
+  if (asset.storageStatus === 'MISSING_REPLACEMENT_REQUIRED') {
+    return {
+      ok: false,
+      code: 'MEDIA_REPLACEMENT_REQUIRED',
+      reason: `Attached file "${asset.fileName}" is missing from storage and flagged for replacement. Upload a replacement file in Content Bank before scheduling.`,
+    };
+  }
+  const needsRupaProxy =
+    asset.storageBackend !== 'R2' || (requireJpeg && !isNativeJpegAsset(asset.mimeType, asset.fileName));
+  if (needsRupaProxy) {
+    const urlCheck = validatePublicHttpsAppUrl(baseUrlOverride);
+    if (!urlCheck.ok) {
+      return {
+        ok: false,
+        code: urlCheck.errorCode,
+        reason: urlCheck.errorMessage,
+      };
+    }
+  }
+  return { ok: true };
 }
 
 /**
@@ -40,13 +68,9 @@ export function evaluateAutoPublishDispatchSupport(params: {
             'Instagram Reel auto-publishing requires 1 vertical MP4 video asset. Render and attach a video in Video Studio or attach an MP4 in Edit Draft.',
         };
       }
-      const urlCheck = validatePublicHttpsAppUrl(baseUrlOverride);
-      if (!urlCheck.ok) {
-        return {
-          supported: false,
-          code: urlCheck.errorCode,
-          reason: urlCheck.errorMessage,
-        };
+      const delivery = checkAssetDeliveryReadiness(videoAssets[0], false, baseUrlOverride);
+      if (!delivery.ok) {
+        return { supported: false, code: delivery.code, reason: delivery.reason };
       }
       return {
         supported: true,
@@ -79,13 +103,9 @@ export function evaluateAutoPublishDispatchSupport(params: {
       };
     }
 
-    const urlCheck = validatePublicHttpsAppUrl(baseUrlOverride);
-    if (!urlCheck.ok) {
-      return {
-        supported: false,
-        code: urlCheck.errorCode,
-        reason: urlCheck.errorMessage,
-      };
+    const delivery = checkAssetDeliveryReadiness(imageAssets[0], true, baseUrlOverride);
+    if (!delivery.ok) {
+      return { supported: false, code: delivery.code, reason: delivery.reason };
     }
 
     return {
@@ -97,13 +117,9 @@ export function evaluateAutoPublishDispatchSupport(params: {
 
   if (platformId === 'FACEBOOK') {
     if (videoAssets.length > 0 && imageAssets.length === 0) {
-      const urlCheck = validatePublicHttpsAppUrl(baseUrlOverride);
-      if (!urlCheck.ok) {
-        return {
-          supported: false,
-          code: urlCheck.errorCode,
-          reason: urlCheck.errorMessage,
-        };
+      const delivery = checkAssetDeliveryReadiness(videoAssets[0], false, baseUrlOverride);
+      if (!delivery.ok) {
+        return { supported: false, code: delivery.code, reason: delivery.reason };
       }
       return {
         supported: true,
@@ -112,13 +128,9 @@ export function evaluateAutoPublishDispatchSupport(params: {
       };
     }
     if (imageAssets.length > 0) {
-      const urlCheck = validatePublicHttpsAppUrl(baseUrlOverride);
-      if (!urlCheck.ok) {
-        return {
-          supported: false,
-          code: urlCheck.errorCode,
-          reason: urlCheck.errorMessage,
-        };
+      const delivery = checkAssetDeliveryReadiness(imageAssets[0], false, baseUrlOverride);
+      if (!delivery.ok) {
+        return { supported: false, code: delivery.code, reason: delivery.reason };
       }
       return {
         supported: true,

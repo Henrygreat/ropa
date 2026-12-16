@@ -10,7 +10,9 @@ import { authAndTeamRouter } from './routes/authAndTeam.js';
 import { workspacesAndContentRouter } from './routes/workspacesAndContent.js';
 import { channelsAndOAuthRouter } from './routes/channelsAndOAuth.js';
 import { studioRouter } from './routes/studio.js';
+import { videoStudioRouter } from './routes/videoStudio.js';
 import { startEmbeddedWorkerLoop } from '../worker/index.js';
+import { startEmbeddedVideoWorkerLoop } from '../worker/videoWorker.js';
 
 function getDeployedCommitSha(): string | null {
   return (
@@ -96,6 +98,7 @@ export function createApp() {
   app.use('/api', workspacesAndContentRouter);
   app.use('/api', channelsAndOAuthRouter);
   app.use('/api', studioRouter);
+  app.use('/api', videoStudioRouter);
 
   // 4. Unknown /api/* MUST return JSON 404 — NEVER fall through to index.html
   app.use('/api', (_req, res) => {
@@ -145,6 +148,11 @@ if (isDirectRun) {
     process.env.ENABLE_EMBEDDED_WORKER === 'true'
       ? startEmbeddedWorkerLoop(prisma, 'web-embedded')
       : null;
+  const stopEmbeddedVideoWorker =
+    process.env.ENABLE_EMBEDDED_VIDEO_WORKER === 'true' ||
+    process.env.ENABLE_EMBEDDED_WORKER === 'true'
+      ? startEmbeddedVideoWorkerLoop(prisma)
+      : null;
 
   const server = app.listen(port, '0.0.0.0', () => {
     console.log(
@@ -162,6 +170,7 @@ if (isDirectRun) {
   const shutdown = (signal: string) => {
     console.log(JSON.stringify({ ts: new Date().toISOString(), service: 'rupa-web-api', message: `Shutdown on ${signal}` }));
     if (stopEmbeddedWorker) stopEmbeddedWorker();
+    if (stopEmbeddedVideoWorker) stopEmbeddedVideoWorker();
     server.close(async () => {
       await prisma.$disconnect();
       process.exit(0);

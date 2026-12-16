@@ -154,13 +154,14 @@ export async function dispatchToLiveProvider(
   }
 
   // Verify required local media file exists on disk before calling Meta
-  if (support.requiresSignedMediaUrl && support.primaryImageAsset) {
-    const filePath = path.join(UPLOAD_DIR, path.basename(support.primaryImageAsset.storageKey));
+  const requiredMediaAsset = support.primaryImageAsset || support.primaryVideoAsset;
+  if (support.requiresSignedMediaUrl && requiredMediaAsset) {
+    const filePath = path.join(UPLOAD_DIR, path.basename(requiredMediaAsset.storageKey));
     if (!fs.existsSync(filePath)) {
       return {
         kind: 'permanent_failure',
         errorCode: 'MEDIA_FILE_MISSING_ON_DISK',
-        errorMessage: `Attached media file "${support.primaryImageAsset.fileName}" is missing from UPLOAD_DIR (${UPLOAD_DIR}). Confirm web and worker share the same persistent uploads volume.`,
+        errorMessage: `Attached media file "${requiredMediaAsset.fileName}" is missing from UPLOAD_DIR (${UPLOAD_DIR}). Confirm web and worker share the same persistent uploads volume.`,
       };
     }
   }
@@ -230,6 +231,47 @@ export async function dispatchToLiveProvider(
           kind: 'permanent_failure',
           errorCode: 'MISSING_PAGE_ID',
           errorMessage: 'Facebook account has no verified Page ID.',
+        };
+      }
+
+      if (support.primaryVideoAsset) {
+        const signed = createSignedMediaUrl({
+          assetId: support.primaryVideoAsset.id,
+          workspaceId: params.workspaceId,
+          ttlSeconds: 900,
+          asJpeg: false,
+        });
+        if (!signed.ok) {
+          return {
+            kind: 'permanent_failure',
+            errorCode: signed.errorCode,
+            errorMessage: signed.errorMessage,
+          };
+        }
+        const form = new URLSearchParams({
+          file_url: signed.url,
+          description: fullCommentary,
+          published: 'true',
+          access_token: params.accessToken,
+        });
+        publishAttemptStarted = true;
+        const vidRes = await fetchJsonSafe(
+          httpFetch,
+          `https://graph.facebook.com/v21.0/${encodeURIComponent(params.externalAccountId)}/videos`,
+          { method: 'POST', body: form, signal: controller.signal }
+        );
+        const videoId = String(vidRes.json.id || '');
+        if (!vidRes.ok || !videoId) {
+          return classifyMetaFailure(
+            vidRes.status,
+            vidRes.json.error,
+            'Facebook Page video publish failed'
+          );
+        }
+        return {
+          kind: 'succeeded',
+          externalPostId: videoId,
+          externalPostUrl: `https://www.facebook.com/${params.externalAccountId}/videos/${videoId}`,
         };
       }
 
@@ -345,20 +387,23 @@ export async function dispatchToLiveProvider(
           errorMessage: 'Instagram account has no verified Instagram Business/Creator User ID.',
         };
       }
-      if (!support.primaryImageAsset) {
+      if (!support.primaryImageAsset && !support.primaryVideoAsset) {
         return {
           kind: 'permanent_failure',
           errorCode: 'MISSING_IMAGE_ASSET',
-          errorMessage: 'Instagram single-image publishing requires 1 attached image asset.',
+          errorMessage: 'Instagram publishing requires 1 attached image or 1 vertical MP4 Reel video.',
         };
       }
 
-      // Mint a short-lived signed HTTPS JPEG URL (Instagram Graph API strictly requires JPEG)
+      const isReelVideo = Boolean(support.primaryVideoAsset);
+      const targetAsset = support.primaryVideoAsset || support.primaryImageAsset!;
+
+      // Mint a short-lived signed HTTPS URL (JPEG for single-image feed, original MP4 for Reels)
       const signed = createSignedMediaUrl({
-        assetId: support.primaryImageAsset.id,
+        assetId: targetAsset.id,
         workspaceId: params.workspaceId,
         ttlSeconds: 900,
-        asJpeg: true,
+        asJpeg: !isReelVideo,
       });
       if (!signed.ok) {
         return {
@@ -368,12 +413,21 @@ export async function dispatchToLiveProvider(
         };
       }
 
-      // Step 1: Create Instagram Media Container
-      const containerForm = new URLSearchParams({
-        image_url: signed.url,
-        caption: fullCommentary,
-        access_token: params.accessToken,
-      });
+      // Step 1: Create Instagram Media Container (Image or REELS video)
+      const containerForm = new URLSearchParams(
+        isReelVideo
+          ? {
+              media_type: 'REELS',
+              video_url: signed.url,
+              caption: fullCommentary,
+              access_token: params.accessToken,
+            }
+          : {
+              image_url: signed.url,
+              caption: fullCommentary,
+              access_token: params.accessToken,
+            }
+      );
       const containerRes = await fetchJsonSafe(
         httpFetch,
         `https://graph.facebook.com/v21.0/${encodeURIComponent(params.externalAccountId)}/media`,

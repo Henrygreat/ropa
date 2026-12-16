@@ -27,6 +27,7 @@ services:
       APP_URL: ${APP_URL:-http://127.0.0.1:8080}
       PORT: 8080
       ENABLE_EMBEDDED_WORKER: "false"
+      ENABLE_EMBEDDED_VIDEO_WORKER: "false"
       DATABASE_URL: ${DATABASE_URL:-postgresql://rupa:changeme_local_only@postgres:5432/rupa_prod?schema=public}
       SESSION_SECRET: ${SESSION_SECRET:-replace_with_64_char_random_hex}
       TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:-replace_with_64_char_random_hex}
@@ -76,6 +77,28 @@ services:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8090/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  video-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.video-worker
+    restart: unless-stopped
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://rupa:changeme_local_only@postgres:5432/rupa_prod?schema=public}
+      VIDEO_WORKER_POLL_INTERVAL_MS: ${VIDEO_WORKER_POLL_INTERVAL_MS:-5000}
+      VIDEO_WORKER_HEALTH_PORT: 8091
+      UPLOAD_DIR: /var/lib/rupa/uploads
+    volumes:
+      - rupa_uploads:/var/lib/rupa/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8091/healthz || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3

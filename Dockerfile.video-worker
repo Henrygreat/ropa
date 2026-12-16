@@ -1,0 +1,35 @@
+# syntax=docker/dockerfile:1
+
+FROM node:20-alpine AS builder
+WORKDIR /app
+RUN apk add --no-cache openssl
+
+COPY package.json package-lock.json* ./
+COPY prisma ./prisma
+RUN npm ci
+
+COPY tsconfig.server.json ./
+COPY server ./server
+COPY worker ./worker
+
+RUN npm run build:server
+
+FROM node:20-alpine AS runner
+WORKDIR /app
+RUN apk add --no-cache openssl wget ffmpeg font-dejavu
+
+ENV NODE_ENV=production
+ENV VIDEO_WORKER_HEALTH_PORT=8091
+ENV UPLOAD_DIR=/var/lib/rupa/uploads
+
+COPY package.json package-lock.json* ./
+COPY prisma ./prisma
+RUN npm ci --omit=dev && npx prisma generate && mkdir -p /var/lib/rupa/uploads
+
+COPY --from=builder /app/dist-server ./dist-server
+
+EXPOSE 8091
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:8091/healthz || exit 1
+
+CMD ["node", "dist-server/worker/videoWorker.js"]

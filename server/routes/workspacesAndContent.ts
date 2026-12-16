@@ -1276,11 +1276,12 @@ workspacesAndContentRouter.post(
         });
       }
 
-      if (support.requiresSignedMediaUrl && support.primaryImageAsset) {
-        const fullPath = path.join(UPLOAD_DIR, path.basename(support.primaryImageAsset.storageKey));
+      const requiredMedia = support.primaryImageAsset || support.primaryVideoAsset;
+      if (support.requiresSignedMediaUrl && requiredMedia) {
+        const fullPath = path.join(UPLOAD_DIR, path.basename(requiredMedia.storageKey));
         if (!fs.existsSync(fullPath)) {
           return res.status(409).json({
-            error: `Cannot schedule auto-publish because attached image "${support.primaryImageAsset.fileName}" is missing on disk. Re-upload the image in Edit Draft.`,
+            error: `Cannot schedule auto-publish because attached media "${requiredMedia.fileName}" is missing on disk. Re-upload or re-render it before scheduling.`,
             code: 'MEDIA_FILE_MISSING_ON_DISK',
           });
         }

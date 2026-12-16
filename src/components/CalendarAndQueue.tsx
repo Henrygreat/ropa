@@ -1277,45 +1277,57 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
 
             {renderVariantFullCard(selectedVariant)}
 
-            {/* Attached Media Previews inside Detail Inspector */}
+            {/* Attached Media Previews inside Detail Inspector (with playable MP4 video preview) */}
             {selectedVariant.assetIds.length > 0 && (
-              <div className="rounded-2xl bg-[#15151C] border border-[#242430] p-4 space-y-2.5">
+              <div className="rounded-2xl bg-[#15151C] border border-[#242430] p-4 space-y-3">
                 <p className="text-xs font-bold text-white">Attached Media</p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-3">
                   {assets
                     .filter((a) => selectedVariant.assetIds.includes(a.id))
                     .map((asset) => (
                       <div
                         key={asset.id}
-                        className="rounded-xl bg-[#111116] border border-[#262632] p-2.5 flex items-center justify-between gap-3"
+                        className="rounded-xl bg-[#111116] border border-[#262632] p-3 space-y-2.5"
                       >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          {asset.mediaType === 'IMAGE' ? (
-                            <img
-                              src={asset.downloadUrl}
-                              alt={asset.title}
-                              className="w-12 h-12 rounded-lg object-cover shrink-0 border border-white/10"
-                            />
-                          ) : (
-                            <div className="w-12 h-12 rounded-lg bg-[#1C1C26] flex items-center justify-center shrink-0">
-                              <Film className="w-5 h-5 text-zinc-300" />
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            {asset.mediaType === 'IMAGE' ? (
+                              <img
+                                src={asset.downloadUrl}
+                                alt={asset.title}
+                                className="w-12 h-12 rounded-lg object-cover shrink-0 border border-white/10"
+                              />
+                            ) : (
+                              <div className="w-12 h-12 rounded-lg bg-[#1C1C26] flex items-center justify-center shrink-0">
+                                <Film className="w-5 h-5 text-sky-300" />
+                              </div>
+                            )}
+                            <div className="min-w-0">
+                              <p className="text-xs font-bold text-white truncate">{asset.title}</p>
+                              <p className="text-[10px] text-zinc-400 truncate">
+                                {asset.fileName} · {asset.aspectRatio}
+                                {asset.durationSec ? ` · ${asset.durationSec}s` : ''}
+                              </p>
                             </div>
-                          )}
-                          <div className="min-w-0">
-                            <p className="text-xs font-bold text-white truncate">{asset.title}</p>
-                            <p className="text-[10px] text-zinc-400 truncate">
-                              {asset.fileName} · {asset.aspectRatio}
-                            </p>
                           </div>
+                          <a
+                            href={asset.downloadUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#1E1E28] hover:bg-[#2A2A38] text-xs font-bold text-white shrink-0"
+                          >
+                            <Download className="w-3.5 h-3.5" /> Download
+                          </a>
                         </div>
-                        <a
-                          href={asset.downloadUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#1E1E28] hover:bg-[#2A2A38] text-xs font-bold text-white shrink-0"
-                        >
-                          <Download className="w-3.5 h-3.5" /> Download
-                        </a>
+
+                        {asset.mediaType === 'VIDEO' && (
+                          <video
+                            src={asset.downloadUrl}
+                            controls
+                            playsInline
+                            className="w-full max-h-[360px] rounded-xl bg-black border border-white/10 object-contain"
+                          />
+                        )}
                       </div>
                     ))}
                 </div>

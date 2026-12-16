@@ -5,6 +5,7 @@ import {
   Check,
   CheckCircle2,
   Edit3,
+  Film,
   Globe,
   Palette,
   Play,
@@ -20,6 +21,7 @@ import { apiRequest, WorkspaceSnapshot } from '../api/client';
 import { PlatformId } from '../types/rupa';
 import { GraphicDesignSpec, GraphicsStudioModal } from './GraphicsStudioModal';
 import { ConnectionStatePill, PlatformBadge } from './PlatformGlyph';
+import { VideoStudioModal } from './VideoStudioModal';
 
 interface StudioPlanEntry {
   id: string;
@@ -130,6 +132,7 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
   const [editCta, setEditCta] = useState('');
   const [editHashtags, setEditHashtags] = useState('');
   const [graphicsEntry, setGraphicsEntry] = useState<StudioPlanEntry | null>(null);
+  const [videoEntry, setVideoEntry] = useState<StudioPlanEntry | null>(null);
 
   const loadPlans = useCallback(async () => {
     setLoading(true);
@@ -761,6 +764,14 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
 
                       <button
                         type="button"
+                        onClick={() => setVideoEntry(entry)}
+                        className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-300 text-xs font-bold"
+                      >
+                        <Film className="w-3.5 h-3.5" /> Video Studio
+                      </button>
+
+                      <button
+                        type="button"
                         disabled={busy}
                         onClick={() => handleRetryEntry(entry.id, 'BOTH')}
                         className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-[#1A1A22] hover:bg-[#252532] border border-[#2D2D3B] text-xs font-bold text-zinc-300"
@@ -909,6 +920,26 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
             await Promise.all([loadPlans(), onRefreshSnapshot()]);
           }}
           onNotify={onNotify}
+        />
+      )}
+
+      {/* Video Studio Modal (9:16 Vertical Short-Form Editor & Background MP4 Render) */}
+      {videoEntry && (
+        <VideoStudioModal
+          workspaceId={workspace.id}
+          workspaceName={workspace.name}
+          planEntryId={videoEntry.id}
+          destinationLabel={`${workspace.name} · ${videoEntry.platformId} · ${
+            accounts.find((a) => a.id === videoEntry.accountId)?.displayName ||
+            videoEntry.platformId
+          }`}
+          assets={assets}
+          onClose={() => setVideoEntry(null)}
+          onRefreshAll={async () => {
+            await Promise.all([loadPlans(), onRefreshSnapshot()]);
+          }}
+          onNotify={onNotify}
+          onNavigateCalendar={() => onNavigate('calendar')}
         />
       )}
     </div>

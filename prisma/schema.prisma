@@ -119,6 +119,23 @@ enum ProductionItemType {
   BOTH
 }
 
+enum VideoProjectStatus {
+  DRAFT
+  ROUGH_CUT_READY
+  RENDERING
+  RENDERED
+  FAILED
+}
+
+enum VideoRenderJobStatus {
+  QUEUED
+  CLAIMED
+  RENDERING
+  SUCCEEDED
+  FAILED
+  CANCELLED
+}
+
 model User {
   id           String     @id @default(cuid())
   email        String     @unique
@@ -189,6 +206,8 @@ model ClientWorkspace {
   contentPlans    MonthlyContentPlan[]
   planEntries     MonthlyPlanEntry[]
   productionJobs  StudioProductionJob[]
+  videoProjects   VideoStudioProject[]
+  videoRenderJobs VideoRenderJob[]
 }
 
 model WorkspaceMembership {
@@ -555,8 +574,9 @@ model MonthlyPlanEntry {
   createdAt         DateTime        @default(now())
   updatedAt         DateTime        @updatedAt
 
-  plan      MonthlyContentPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
-  workspace ClientWorkspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  plan         MonthlyContentPlan  @relation(fields: [planId], references: [id], onDelete: Cascade)
+  workspace    ClientWorkspace     @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  videoProject VideoStudioProject?
 
   @@index([planId, dayNumber, slotIndex])
   @@index([workspaceId, status])
@@ -587,5 +607,70 @@ model StudioProductionJob {
   workspace ClientWorkspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
 
   @@index([planId, createdAt])
+  @@index([workspaceId, status])
+}
+
+model VideoStudioProject {
+  id                  String             @id @default(cuid())
+  workspaceId         String
+  planEntryId         String?            @unique
+  linkedVariantId     String?
+  accountId           String
+  platformId          PlatformId
+  formatId            String             @default("ig_reel")
+  title               String
+  briefSummary        String             @default("")
+  targetDurationSec   Int                @default(30)
+  aspectRatio         String             @default("9:16")
+  width               Int                @default(1080)
+  height              Int                @default(1920)
+  status              VideoProjectStatus @default(DRAFT)
+  transcript          Json               @default("[]")
+  reviewChecks        Json               @default("{}")
+  editDecisionList    Json               @default("{}")
+  edlVersion          Int                @default(1)
+  latestRenderAssetId String?
+  latestRenderJobId   String?
+  createdByUserId     String?
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
+
+  workspace  ClientWorkspace   @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  planEntry  MonthlyPlanEntry? @relation(fields: [planEntryId], references: [id], onDelete: SetNull)
+  renderJobs VideoRenderJob[]
+
+  @@index([workspaceId, createdAt])
+  @@index([workspaceId, status])
+}
+
+model VideoRenderJob {
+  id                 String               @id @default(cuid())
+  projectId          String
+  workspaceId        String
+  expectedEdlVersion Int
+  status             VideoRenderJobStatus @default(QUEUED)
+  progressPct        Int                  @default(0)
+  stageLabel         String               @default("Queued for video render worker")
+  outputAssetId      String?
+  outputDurationSec  Float?
+  outputWidth        Int?
+  outputHeight       Int?
+  outputSizeBytes    Int?
+  errorCode          String?
+  errorMessage       String?
+  attempts           Int                  @default(0)
+  maxAttempts        Int                  @default(3)
+  lockedAt           DateTime?
+  lockedBy           String?
+  startedAt          DateTime?
+  completedAt        DateTime?
+  createdAt          DateTime             @default(now())
+  updatedAt          DateTime             @updatedAt
+
+  project   VideoStudioProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  workspace ClientWorkspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt])
+  @@index([projectId, createdAt])
   @@index([workspaceId, status])
 }

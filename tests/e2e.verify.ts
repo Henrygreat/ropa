@@ -16,7 +16,7 @@ process.env.COOKIE_SECURE = 'false';
 process.env.TOKEN_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 process.env.SESSION_SECRET = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
 process.env.UPLOAD_DIR = TEST_UPLOAD_DIR;
-process.env.DATABASE_URL = `postgresql://postgres:postgres@127.0.0.1:${PG_PORT}/rupa_test?schema=public&connection_limit=10`;
+process.env.DATABASE_URL = `postgresql://postgres:postgres@127.0.0.1:${PG_PORT}/rupa_test?schema=public&connection_limit=4&pool_timeout=30`;
 
 class CookieJar {
   cookies = new Map<string, string>();
@@ -1914,6 +1914,400 @@ async function main() {
         'Auto-Publish E2E (IG Single-Image Signed PNG->JPEG + Container->Status->Publish->Permalink, FB Photo Flow & No Orphaned Scheduled)',
         'PNG transcoded to real JPEG (0xFF 0xD8, CORP cross-origin, tampered sig=403), IG container IN_PROGRESS->FINISHED->media_publish->permalink saved, FB /photos+permalink saved, multi-image IG blocked at /queue (409), disabled account synced variant to FAILED (never stuck Scheduled)'
       );
+
+      // T11: Rupa Video Studio Complete Edit E2E (30s Vertical LoveWorld Telford Sunday Invitation MP4,
+      // Change Opening Clip, Correct Caption, Replace Closing Card, Render MP4, Attach, Preview in Calendar & Dry-Run Publish)
+      const { execFile } = await import('node:child_process');
+      const { promisify } = await import('node:util');
+      const cryptoMod = await import('node:crypto');
+      const execFileAsync = promisify(execFile);
+      const { resolveFfmpegBinaries, probeMediaFile } = await import('../server/videoStudioEngine.js');
+      const { runSingleVideoRenderCycle } = await import('../worker/videoWorker.js');
+      const { ffmpegPath } = resolveFfmpegBinaries();
+
+      const sampleMediaDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rupa-video-samples-'));
+      try {
+        const makeSampleMp4 = async (filePath: string, durationSec: number, color: string, freq: number) => {
+          await execFileAsync(ffmpegPath, [
+            '-y',
+            '-f', 'lavfi', '-i', `color=c=${color}:s=540x960:d=${durationSec}:r=24`,
+            '-f', 'lavfi', '-i', `sine=frequency=${freq}:duration=${durationSec}:sample_rate=44100`,
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac', '-b:a', '96k', '-shortest',
+            filePath,
+          ]);
+        };
+
+        const spokenMp4Path = path.join(sampleMediaDir, 'pastor-sunday-invitation.mp4');
+        const openClipAPath = path.join(sampleMediaDir, 'worship-opening-clip-a.mp4');
+        const openClipBPath = path.join(sampleMediaDir, 'worship-opening-clip-b.mp4');
+        const musicWavPath = path.join(sampleMediaDir, 'approved-worship-bed.wav');
+
+        await makeSampleMp4(spokenMp4Path, 24, '0x1B2845', 330);
+        await makeSampleMp4(openClipAPath, 5, '0x274060', 440);
+        await makeSampleMp4(openClipBPath, 5, '0xEE4216', 520);
+        await execFileAsync(ffmpegPath, [
+          '-y',
+          '-f', 'lavfi', '-i', 'sine=frequency=220:duration=8:sample_rate=44100',
+          musicWavPath,
+        ]);
+
+        const closingCardPngBuf = await sharpModule({
+          create: { width: 540, height: 960, channels: 4, background: { r: 20, g: 24, b: 36, alpha: 1 } },
+        })
+          .png()
+          .toBuffer();
+
+        const uploadLocalAsset = async (
+          fileBuf: Buffer,
+          fileName: string,
+          mimeType: string,
+          title: string,
+          aspectRatio = '9:16'
+        ) => {
+          const fd = new FormData();
+          fd.append('file', new Blob([fileBuf], { type: mimeType }), fileName);
+          fd.append('title', title);
+          fd.append('aspectRatio', aspectRatio);
+          fd.append('hasLicensedAudio', 'true');
+          const res = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/assets`, undefined, {
+            formData: fd,
+          });
+          assert.equal(res.status, 201);
+          return res.json.asset;
+        };
+
+        const spokenAsset = await uploadLocalAsset(
+          fs.readFileSync(spokenMp4Path),
+          'pastor-sunday-invitation.mp4',
+          'video/mp4',
+          'LoveWorld Telford Pastor Sunday Invitation'
+        );
+        const openAssetA = await uploadLocalAsset(
+          fs.readFileSync(openClipAPath),
+          'worship-opening-clip-a.mp4',
+          'video/mp4',
+          'Worship Opening Clip A'
+        );
+        const openAssetB = await uploadLocalAsset(
+          fs.readFileSync(openClipBPath),
+          'worship-opening-clip-b.mp4',
+          'video/mp4',
+          'Worship Opening Clip B (Replacement)'
+        );
+        const musicAsset = await uploadLocalAsset(
+          fs.readFileSync(musicWavPath),
+          'approved-worship-bed.wav',
+          'audio/wav',
+          'Approved Worship Instrumental Bed'
+        );
+        const closingGraphicAsset = await uploadLocalAsset(
+          closingCardPngBuf,
+          'sunday-closing-card-flyer.png',
+          'image/png',
+          'LoveWorld Telford Sunday Closing Card'
+        );
+
+        // Hash original uploaded video on disk before any Video Studio edits to prove non-destructive preservation
+        const spokenDbRow = await prisma.contentAsset.findUnique({ where: { id: spokenAsset.id } });
+        const origSpokenDiskPath = path.join(TEST_UPLOAD_DIR, path.basename(spokenDbRow!.storageKey));
+        const origSpokenHashBefore = cryptoMod
+          .createHash('sha256')
+          .update(fs.readFileSync(origSpokenDiskPath))
+          .digest('hex');
+
+        // Pick an existing LoveWorld Telford monthly plan entry to link our Video Studio project
+        const videoPlanEntry = week1Entries.find((e: any) => e.platformId === 'INSTAGRAM') || week1Entries[0];
+
+        // 11A. Open Video Studio project linked to that monthly plan entry (on connected test IG account)
+        const openVideoProj = await reqJson(
+          baseUrl,
+          adminJar,
+          'POST',
+          `/api/workspaces/${lwWs.id}/video-studio/projects`,
+          {
+            planEntryId: videoPlanEntry.id,
+            accountId: lwIgConnectedTest.id,
+            formatId: 'ig_reel',
+            title: 'LoveWorld Telford 30s Sunday Invitation',
+            targetDurationSec: 30,
+          }
+        );
+        assert.equal(openVideoProj.status, 201);
+        const videoProj = openVideoProj.json.project;
+        assert.equal(videoProj.planEntryId, videoPlanEntry.id);
+
+        // Ensure project targets connected test Instagram account for Reel auto-publish verification
+        await prisma.videoStudioProject.update({
+          where: { id: videoProj.id },
+          data: { accountId: lwIgConnectedTest.id, platformId: 'INSTAGRAM', formatId: 'ig_reel' },
+        });
+
+        // 11B. Transcribe spoken footage with timestamps & contextual excerpt suggestions
+        const transcribeRes = await reqJson(
+          baseUrl,
+          adminJar,
+          'POST',
+          `/api/workspaces/${lwWs.id}/video-studio/projects/${videoProj.id}/transcribe`,
+          {
+            assetId: spokenAsset.id,
+            speakerName: 'Pastor LoveWorld Telford',
+            spokenNotes:
+              'Good morning Telford, you are warmly invited to Sunday Service!\nJoin us at 10:00 AM for uplifting worship and the Word.\nBring your family — children church is ready for every age.\nWe cannot wait to welcome you this Sunday at LoveWorld Telford.',
+          }
+        );
+        assert.equal(transcribeRes.status, 200);
+        assert.equal(transcribeRes.json.segments.length, 4);
+        assert.ok(transcribeRes.json.segments.some((s: any) => s.suggestedExcerpt === true));
+
+        // 11C. Assemble 30-second vertical rough cut using opening clip A, spoken clip & approved music
+        const roughCutRes = await reqJson(
+          baseUrl,
+          adminJar,
+          'POST',
+          `/api/workspaces/${lwWs.id}/video-studio/projects/${videoProj.id}/rough-cut`,
+          {
+            targetDurationSec: 30,
+            videoAssetIds: [spokenAsset.id, openAssetA.id],
+            musicAssetId: musicAsset.id,
+          }
+        );
+        assert.equal(roughCutRes.status, 200);
+        const initialEdl = roughCutRes.json.project.editDecisionList;
+        assert.ok(initialEdl.clips.length >= 2, 'Expected multi-clip rough cut');
+        assert.equal(initialEdl.clips[0].assetId, openAssetA.id);
+        assert.equal(initialEdl.audio.musicAssetId, musicAsset.id);
+
+        // 11D. User edits: (1) change opening clip A -> B, (2) correct caption, (3) replace closing card with uploaded graphic, exact 30.0s!
+        const editedEdl = {
+          ...initialEdl,
+          clips: [
+            {
+              ...initialEdl.clips[0],
+              assetId: openAssetB.id,
+              label: openAssetB.title,
+              trimStartSec: 0,
+              trimEndSec: 4,
+            },
+            {
+              ...initialEdl.clips[1],
+              assetId: spokenAsset.id,
+              trimStartSec: 0,
+              trimEndSec: 22,
+            },
+          ],
+          captions: [
+            {
+              id: 'cap_1',
+              startSec: 0.5,
+              endSec: 8,
+              text: 'Join LoveWorld Telford this Sunday at 10:00 AM!',
+              yPositionPct: 72,
+            },
+            {
+              id: 'cap_2',
+              startSec: 8.5,
+              endSec: 22,
+              text: 'Worship, the Word, and warm fellowship for the whole family.',
+              yPositionPct: 72,
+            },
+          ],
+          closingCard: {
+            ...initialEdl.closingCard,
+            enabled: true,
+            durationSec: 4, // 4s opening + 22s spoken + 4s closing = exact 30.0s!
+            mode: 'custom_graphic',
+            customCardAssetId: closingGraphicAsset.id,
+          },
+        };
+
+        const saveEditRes = await reqJson(
+          baseUrl,
+          adminJar,
+          'PATCH',
+          `/api/workspaces/${lwWs.id}/video-studio/projects/${videoProj.id}`,
+          {
+            editDecisionList: editedEdl,
+            reviewChecks: {
+              transcriptReviewed: true,
+              namesVerified: true,
+              quotesInContext: true,
+              eventDetailsConfirmed: true,
+              notes: 'Verified Sunday 10:00 AM time and speaker quote.',
+            },
+          }
+        );
+        assert.equal(saveEditRes.status, 200);
+        assert.equal(saveEditRes.json.project.editDecisionList.clips[0].assetId, openAssetB.id);
+        assert.equal(
+          saveEditRes.json.project.editDecisionList.captions[0].text,
+          'Join LoveWorld Telford this Sunday at 10:00 AM!'
+        );
+        assert.equal(
+          saveEditRes.json.project.editDecisionList.closingCard.customCardAssetId,
+          closingGraphicAsset.id
+        );
+
+        // 11E. Queue background MP4 render job (separate queue from PublishJob!) and run video render worker
+        const queueRenderRes = await reqJson(
+          baseUrl,
+          adminJar,
+          'POST',
+          `/api/workspaces/${lwWs.id}/video-studio/projects/${videoProj.id}/render`
+        );
+        assert.equal(queueRenderRes.status, 201);
+        assert.equal(queueRenderRes.json.job.status, 'QUEUED');
+
+        const renderCycle = await runSingleVideoRenderCycle(prisma, 'test-video-worker');
+        assert.equal(renderCycle.claimed, true);
+        assert.equal(renderCycle.finalStatus, 'SUCCEEDED');
+        assert.ok(renderCycle.outputAssetId, 'Expected rendered MP4 ContentAsset ID');
+
+        // Probe the rendered MP4 on disk & confirm exact 30s vertical 9:16 H.264/AAC output!
+        const renderedDbRow = await prisma.contentAsset.findUnique({ where: { id: renderCycle.outputAssetId! } });
+        assert.equal(renderedDbRow?.mediaType, 'VIDEO');
+        assert.equal(renderedDbRow?.mimeType, 'video/mp4');
+        const renderedDiskPath = path.join(TEST_UPLOAD_DIR, path.basename(renderedDbRow!.storageKey));
+        const probedRender = await probeMediaFile(renderedDiskPath);
+        assert.equal(probedRender.hasVideo, true);
+        assert.equal(probedRender.hasAudio, true);
+        assert.equal(probedRender.videoCodec, 'h264');
+        assert.equal(probedRender.audioCodec, 'aac');
+        assert.equal(probedRender.width, 540);
+        assert.equal(probedRender.height, 960);
+        assert.ok(
+          probedRender.durationSec >= 29 && probedRender.durationSec <= 31,
+          `Expected ~30s vertical MP4, got ${probedRender.durationSec}s`
+        );
+
+        // Confirm original uploaded footage was preserved byte-for-byte
+        const origSpokenHashAfter = cryptoMod
+          .createHash('sha256')
+          .update(fs.readFileSync(origSpokenDiskPath))
+          .digest('hex');
+        assert.equal(origSpokenHashAfter, origSpokenHashBefore);
+
+        // 11F. Attach finished 30s MP4 render to original planned post & preview playable MP4 from Calendar & Queue!
+        const attachRes = await reqJson(
+          baseUrl,
+          adminJar,
+          'POST',
+          `/api/workspaces/${lwWs.id}/video-studio/projects/${videoProj.id}/attach`
+        );
+        assert.equal(attachRes.status, 201);
+        const videoVariant = attachRes.json.variant;
+        assert.equal(videoVariant.formatId, 'ig_reel');
+        assert.deepEqual(videoVariant.assetIds, [renderCycle.outputAssetId]);
+
+        // Verify Calendar & Queue snapshot exposes the attached MP4 and preview stream returns valid video/mp4 bytes
+        const calSnapWithVideo = await reqJson(baseUrl, adminJar, 'GET', `/api/workspaces/${lwWs.id}/snapshot`);
+        const calVideoVar = calSnapWithVideo.json.variants.find((v: any) => v.id === videoVariant.id);
+        const calVideoAsset = calSnapWithVideo.json.assets.find((a: any) => a.id === renderCycle.outputAssetId);
+        assert.ok(calVideoVar && calVideoAsset);
+        const previewStreamRes = await fetch(`${baseUrl}${calVideoAsset.downloadUrl}`, {
+          headers: { Cookie: adminJar.header() },
+        });
+        assert.equal(previewStreamRes.status, 200);
+        assert.equal(previewStreamRes.headers.get('content-type'), 'video/mp4');
+        const mp4Bytes = Buffer.from(await previewStreamRes.arrayBuffer());
+        assert.ok(mp4Bytes.subarray(4, 8).toString('ascii') === 'ftyp', 'Streamed preview must be valid MP4');
+
+        // 11G. Approve video post, then verify changing/re-attaching a new render revokes approval!
+        await prisma.connectedAccount.update({
+          where: { id: lwIgConnectedTest.id },
+          data: { autoPublishEnabled: true },
+        });
+        const approveVid1 = await reqJson(
+          baseUrl,
+          adminJar,
+          'POST',
+          `/api/workspaces/${lwWs.id}/variants/${videoVariant.id}/approve`
+        );
+        assert.equal(approveVid1.status, 200);
+        assert.equal(approveVid1.json.variant.encifApproved, true);
+
+        // Re-render v2 and re-attach -> MUST revoke prior approval automatically!
+        await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/video-studio/projects/${videoProj.id}/render`);
+        const renderCycle2 = await runSingleVideoRenderCycle(prisma, 'test-video-worker');
+        assert.equal(renderCycle2.finalStatus, 'SUCCEEDED');
+        const attachV2 = await reqJson(
+          baseUrl,
+          adminJar,
+          'POST',
+          `/api/workspaces/${lwWs.id}/video-studio/projects/${videoProj.id}/attach`
+        );
+        assert.equal(attachV2.status, 201);
+        assert.equal(attachV2.json.approvalRevoked, true);
+        assert.equal(attachV2.json.variant.encifApproved, false);
+        assert.equal(attachV2.json.variant.contentVersion, 2);
+
+        // Fresh ENCIF approval for v2 -> Queue on test Instagram account -> Dispatch Reel through REAL Meta worker flow!
+        const approveVid2 = await reqJson(
+          baseUrl,
+          adminJar,
+          'POST',
+          `/api/workspaces/${lwWs.id}/variants/${videoVariant.id}/approve`
+        );
+        assert.equal(approveVid2.status, 200);
+
+        const queueVidRes = await reqJson(
+          baseUrl,
+          adminJar,
+          'POST',
+          `/api/workspaces/${lwWs.id}/variants/${videoVariant.id}/queue`,
+          { scheduledFor: new Date(Date.now() - 30_000).toISOString() }
+        );
+        assert.equal(queueVidRes.status, 201);
+
+        let reelVideoDownloadVerified = false;
+        setWorkerFetchForTests(async (input, init) => {
+          const u = String(input);
+          const bodyParams = new URLSearchParams(init?.body ? init.body.toString() : '');
+          if (u.includes('/17841400000999999/media') && !u.includes('media_publish')) {
+            assert.equal(bodyParams.get('media_type'), 'REELS');
+            const vidUrl = bodyParams.get('video_url') || '';
+            assert.ok(vidUrl.startsWith(`${baseUrl}/api/media/signed/${renderCycle2.outputAssetId}`));
+            const dl = await fetch(vidUrl);
+            assert.equal(dl.status, 200);
+            assert.equal(dl.headers.get('content-type'), 'video/mp4');
+            reelVideoDownloadVerified = true;
+            return mockJson({ id: 'ig_reel_container_505' });
+          }
+          if (u.includes('/ig_reel_container_505?fields=status_code')) {
+            return mockJson({ status_code: 'FINISHED' });
+          }
+          if (u.includes('/17841400000999999/media_publish')) {
+            assert.equal(bodyParams.get('creation_id'), 'ig_reel_container_505');
+            return mockJson({ id: 'ig_reel_media_808' });
+          }
+          if (u.includes('/ig_reel_media_808?fields=id,permalink')) {
+            return mockJson({ id: 'ig_reel_media_808', permalink: 'https://www.instagram.com/reel/C_telford_30s/' });
+          }
+          throw new Error(`Unexpected Reel fetch URL: ${u}`);
+        });
+
+        await runSinglePollCycle(prisma, 'test-worker-reel-real', dispatchToLiveProvider);
+        assert.equal(reelVideoDownloadVerified, true);
+
+        const publishedReel = await prisma.channelVariant.findUnique({ where: { id: videoVariant.id } });
+        assert.equal(publishedReel?.status, 'PUBLISHED_AUTO');
+        assert.ok(publishedReel?.publishedAt);
+        assert.equal(publishedReel?.externalPostId, 'ig_reel_media_808');
+        assert.equal(publishedReel?.externalPostUrl, 'https://www.instagram.com/reel/C_telford_30s/');
+
+        pass(
+          'Video Studio Complete Edit E2E (30s Vertical LoveWorld Telford MP4, Opening Swap, Caption Fix, Closing Card Swap, Background Render, Calendar Preview & Reel Dry-Run Publish)',
+          `Rendered real ${probedRender.width}x${probedRender.height} ${probedRender.durationSec}s H.264/AAC MP4 (${Math.round(
+            mp4Bytes.length / 1024
+          )}KB), original footage SHA-256 untouched, Calendar video/mp4 preview verified, v2 re-render revoked approval, test IG Reel auto-published with permalink`
+        );
+      } finally {
+        try {
+          fs.rmSync(sampleMediaDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 150 });
+        } catch {
+          // ignore
+        }
+      }
     } finally {
       setWorkerFetchForTests(null);
       if (prevAppUrl === undefined) delete process.env.APP_URL;

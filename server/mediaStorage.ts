@@ -443,6 +443,7 @@ export function isNativeJpegAsset(mimeType: string | null, fileName: string): bo
 export async function createProviderMediaDownloadUrl(params: {
   assetId: string;
   workspaceId: string;
+  platformId?: string;
   storageBackend: StorageBackend;
   storageKey: string;
   mimeType: string | null;
@@ -453,13 +454,23 @@ export async function createProviderMediaDownloadUrl(params: {
   | { ok: true; url: string; expiresAt: Date; deliveryMode: 'r2_presigned' | 'rupa_signed_proxy' }
   | { ok: false; errorCode: string; errorMessage: string }
 > {
+  const isInstagram = params.platformId?.toUpperCase() === 'INSTAGRAM' || params.requireJpeg;
+  const igDeliveryMode = (process.env.INSTAGRAM_MEDIA_DELIVERY_MODE || 'rupa_signed_proxy')
+    .trim()
+    .toLowerCase();
+
+  // Instagram Graph API crawlers frequently return error 9004 on direct Cloudflare R2 S3 API
+  // presigned URLs (e.g. SigV4 GET-only URLs rejecting HEAD probes or query-param stripping).
+  // Route Instagram media (including native JPEGs) through Rupa's signed HTTPS media endpoint
+  // (/api/media/signed/:assetId/image.jpg), which reads from the private R2 bucket server-side,
+  // supports both HEAD and GET, and serves normalized baseline sRGB JPEG.
+  const forceRupaSignedProxy = isInstagram && igDeliveryMode !== 'r2_presigned';
   const needsTranscode = params.requireJpeg && !isNativeJpegAsset(params.mimeType, params.fileName);
 
-  if (params.storageBackend === 'R2' && !needsTranscode) {
+  if (params.storageBackend === 'R2' && !needsTranscode && !forceRupaSignedProxy) {
     const presigned = await createPresignedR2GetUrl({
       storageKey: params.storageKey,
       expiresInSeconds: params.ttlSeconds,
-      responseContentType: params.requireJpeg ? 'image/jpeg' : params.mimeType || undefined,
     });
     if (!presigned.ok) return presigned;
     return { ...presigned, deliveryMode: 'r2_presigned' };
@@ -470,6 +481,7 @@ export async function createProviderMediaDownloadUrl(params: {
     workspaceId: params.workspaceId,
     ttlSeconds: params.ttlSeconds ?? 900,
     asJpeg: params.requireJpeg,
+    fileName: params.fileName,
   });
   if (!signed.ok) return signed;
   return { ...signed, deliveryMode: 'rupa_signed_proxy' };

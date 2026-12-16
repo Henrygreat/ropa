@@ -20,6 +20,7 @@ import {
   putMediaObject,
 } from '../mediaStorage.js';
 import { evaluateAutoPublishDispatchSupport } from '../publishSupport.js';
+import { sanitizePublishError } from '../errorSanitizer.js';
 import { validateVariantServerSide } from '../variantValidation.js';
 
 export const workspacesAndContentRouter = Router();
@@ -374,7 +375,29 @@ workspacesAndContentRouter.get(
           };
 
       const assetById = new Map(assets.map((a) => [a.id, a]));
+      const sanitizedPublishJobs = publishJobs.map((j) => ({
+        ...j,
+        lastErrorMessage: sanitizePublishError({
+          platformId: j.platformId,
+          errorCode: j.lastErrorCode,
+          errorMessage: j.lastErrorMessage,
+        }),
+      }));
+
       const variantsWithHealth = variants.map((v) => {
+        const sanitizedVariantJobs = v.publishJobs.map((j) => ({
+          ...j,
+          lastErrorMessage: sanitizePublishError({
+            platformId: j.platformId,
+            errorCode: j.lastErrorCode,
+            errorMessage: j.lastErrorMessage,
+          }),
+        }));
+        const sanitizedVariantErrorDetail = sanitizePublishError({
+          platformId: v.platformId,
+          errorCode: v.lastErrorCode,
+          errorMessage: v.lastErrorDetail,
+        });
         const attached = v.assetIds
           .map((id) => assetById.get(id))
           .filter((a): a is NonNullable<typeof a> => Boolean(a));
@@ -383,9 +406,9 @@ workspacesAndContentRouter.get(
           formatId: v.formatId,
           attachedAssets: attached,
         });
-        const latestJob = v.publishJobs[0] || null;
+        const latestJob = sanitizedVariantJobs[0] || null;
         const activeJob =
-          v.publishJobs.find(
+          sanitizedVariantJobs.find(
             (j) =>
               (j.status === 'QUEUED' || j.status === 'RETRY_SCHEDULED' || j.status === 'CLAIMED') &&
               j.expectedContentVersion === v.contentVersion
@@ -397,7 +420,7 @@ workspacesAndContentRouter.get(
         let actionableIssue: string | null = null;
         if (v.status === 'FAILED') {
           actionableIssue =
-            v.lastErrorDetail ||
+            sanitizedVariantErrorDetail ||
             latestJob?.lastErrorMessage ||
             'Publishing failed. Inspect the error details, fix the issue, or switch to Manual Handoff.';
         } else if (latestJob?.status === 'NEEDS_RECONCILIATION') {
@@ -420,22 +443,31 @@ workspacesAndContentRouter.get(
             'Scheduled time has passed and the job is waiting for worker pickup. Check worker health and logs.';
         }
 
+        const sanitizedActionableIssue = sanitizePublishError({
+          platformId: v.platformId,
+          errorCode: latestJob?.lastErrorCode || v.lastErrorCode,
+          errorMessage: actionableIssue,
+        });
+
         return {
           ...v,
+          lastErrorDetail: sanitizedVariantErrorDetail,
+          publishJobs: sanitizedVariantJobs,
           queueHealth: {
             hasActiveJob: Boolean(activeJob),
             activeJobId: activeJob?.id || null,
             activeJobStatus: activeJob?.status || null,
             latestJobStatus: latestJob?.status || null,
             latestJobErrorCode: latestJob?.lastErrorCode || v.lastErrorCode || null,
-            latestJobErrorMessage: latestJob?.lastErrorMessage || v.lastErrorDetail || null,
+            latestJobErrorMessage:
+              latestJob?.lastErrorMessage || sanitizedVariantErrorDetail || null,
             isOrphanedScheduled,
             isOverdue,
             workerHealthy,
             autoPublishSupported: autoPublishSupport.supported,
             autoPublishUnsupportedCode: autoPublishSupport.code || null,
             autoPublishUnsupportedReason: autoPublishSupport.reason || null,
-            actionableIssue,
+            actionableIssue: sanitizedActionableIssue,
           },
         };
       });
@@ -450,7 +482,7 @@ workspacesAndContentRouter.get(
         })),
         campaigns,
         variants: variantsWithHealth,
-        publishJobs,
+        publishJobs: sanitizedPublishJobs,
         interactions,
         workerHeartbeats,
         workerStatus,
@@ -614,9 +646,12 @@ workspacesAndContentRouter.post(
   }
 );
 
-// Short-lived HMAC-SHA256 signed media fetch endpoint (used for PNG->JPEG Instagram transcoding or LOCAL fallback).
+// Short-lived HMAC-SHA256 signed media fetch endpoint (used for Instagram delivery, JPEG normalization, and LOCAL fallback).
+// Supports both `/media/signed/:assetId` and `/media/signed/:assetId/:fileHint` (e.g. `/image.jpg`) on GET and HEAD.
 // Reads from unified storage (private Cloudflare R2 or local disk) and never requires user session cookies.
-workspacesAndContentRouter.get('/media/signed/:assetId', async (req, res, next) => {
+workspacesAndContentRouter.get(
+  ['/media/signed/:assetId', '/media/signed/:assetId/:fileHint'],
+  async (req, res, next) => {
   try {
     const assetId = req.params.assetId;
     const exp = typeof req.query.exp === 'string' ? req.query.exp : '';

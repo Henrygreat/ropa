@@ -2483,64 +2483,217 @@ async function main() {
           .digest('hex');
         assert.equal(open2Sha, jpegSha256);
 
-        // 12D. Confirm Publishing Worker reads the same R2 JPEG & issues a short-lived presigned R2 URL to Meta!
-        const r2Camp = await reqJson(redeployedUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/campaigns`, {
-          title: 'R2 Redeploy Persistence Publish Check',
-          coreIdea: 'Verify worker reads persistent R2 JPEG after redeploy.',
-          variants: [
-            {
-              accountId: lwIgConnectedTest.id,
-              platformId: 'INSTAGRAM',
-              formatId: 'ig_carousel',
-              headline: 'R2 Persistent Flyer Post',
-              caption: 'Uploaded before redeploy, read from Cloudflare R2 by worker!',
-              hashtags: ['#LoveWorldTelford'],
-              assetIds: [r2Asset.id],
-              scheduledFor: new Date(Date.now() - 30_000).toISOString(),
-              submitForApproval: true,
+        // 12D. Verify fresh R2 presigned URL directly (unauthenticated GET -> 200 image/jpeg + JPEG SOI),
+        // AND confirm Publishing Worker routes Instagram Single Image native R2 JPEGs through Rupa's signed
+        // HTTPS media endpoint (/api/media/signed/:assetId/image.jpg) while keeping R2 strictly private!
+        const { createPresignedR2GetUrl } = await import('../server/mediaStorage.js');
+        const directR2Signed = await createPresignedR2GetUrl({
+          storageKey: r2Asset.storageKey,
+          expiresInSeconds: 900,
+        });
+        assert.equal(directR2Signed.ok, true);
+        if (!directR2Signed.ok) throw new Error(directR2Signed.errorMessage);
+        const directR2SignedUrl = directR2Signed.url;
+        assert.ok(directR2SignedUrl.includes('X-Amz-Signature='), 'Fresh R2 URL must be SigV4 signed');
+        assert.ok(directR2SignedUrl.includes('X-Amz-Expires=900'), 'Fresh R2 URL must be short-lived (900s)');
+        const directR2Get = await fetch(directR2SignedUrl);
+        assert.equal(directR2Get.status, 200);
+        assert.equal(directR2Get.headers.get('content-type'), 'image/jpeg');
+        const directR2Buf = Buffer.from(await directR2Get.arrayBuffer());
+        assert.equal(directR2Buf[0], 0xff, 'Direct R2 GET must return valid JPEG SOI (0xFF)');
+        assert.equal(directR2Buf[1], 0xd8, 'Direct R2 GET must return valid JPEG SOI (0xD8)');
+        assert.equal(
+          cryptoMod.createHash('sha256').update(directR2Buf).digest('hex'),
+          jpegSha256
+        );
+
+        const prevAppUrlForR2 = process.env.APP_URL;
+        process.env.APP_URL = redeployedUrl;
+        try {
+          const r2Camp = await reqJson(redeployedUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/campaigns`, {
+            title: 'R2 Redeploy Persistence Single-Image Publish Check',
+            coreIdea: 'Verify worker delivers persistent private R2 JPEG to Instagram via Rupa signed endpoint.',
+            variants: [
+              {
+                accountId: lwIgConnectedTest.id,
+                platformId: 'INSTAGRAM',
+                formatId: 'ig_single_image',
+                headline: 'R2 Persistent Single Image Flyer',
+                caption: 'Uploaded before redeploy, delivered via Rupa signed HTTPS endpoint from private R2!',
+                hashtags: ['#LoveWorldTelford'],
+                assetIds: [r2Asset.id],
+                scheduledFor: new Date(Date.now() - 30_000).toISOString(),
+                submitForApproval: true,
+              },
+            ],
+          });
+          assert.equal(r2Camp.status, 201);
+          const r2VarId = r2Camp.json.variants[0].id;
+          await reqJson(redeployedUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/variants/${r2VarId}/approve`);
+          const r2Queue = await reqJson(redeployedUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/variants/${r2VarId}/queue`);
+          assert.equal(r2Queue.status, 201);
+
+          let rupaSignedProxyVerified = false;
+          setWorkerFetchForTests(async (input, init) => {
+            const u = String(input);
+            const bodyParams = new URLSearchParams(init?.body ? init.body.toString() : '');
+            if (u.includes('/17841400000999999/media') && !u.includes('media_publish')) {
+              const imgUrl = bodyParams.get('image_url') || '';
+              assert.ok(
+                imgUrl.startsWith(`${redeployedUrl}/api/media/signed/${r2Asset.id}/image.jpg?`),
+                `Expected Rupa signed HTTPS media proxy URL with .jpg path, got ${imgUrl}`
+              );
+              assert.ok(imgUrl.includes('fmt=jpeg') && imgUrl.includes('sig='));
+
+              // Meta crawlers issue unauthenticated HEAD & GET without cookies — verify both return 200 image/jpeg!
+              const headCheck = await fetch(imgUrl, { method: 'HEAD' });
+              assert.equal(headCheck.status, 200);
+              assert.equal(headCheck.headers.get('content-type'), 'image/jpeg');
+              assert.equal(headCheck.headers.get('cross-origin-resource-policy'), 'cross-origin');
+
+              const dl = await fetch(imgUrl);
+              assert.equal(dl.status, 200);
+              assert.equal(dl.headers.get('content-type'), 'image/jpeg');
+              const dlBuf = Buffer.from(await dl.arrayBuffer());
+              assert.equal(dlBuf[0], 0xff);
+              assert.equal(dlBuf[1], 0xd8);
+              assert.equal(dlBuf[dlBuf.length - 2], 0xff);
+              assert.equal(dlBuf[dlBuf.length - 1], 0xd9);
+              assert.ok(dlBuf.length > 100, 'Normalized baseline JPEG bytes must be non-empty');
+              rupaSignedProxyVerified = true;
+              return mockJson({ id: 'ig_r2_container_1' });
+            }
+            if (u.includes('/ig_r2_container_1?fields=status_code')) {
+              return mockJson({ status_code: 'FINISHED' });
+            }
+            if (u.includes('/17841400000999999/media_publish')) {
+              return mockJson({ id: 'ig_r2_media_1' });
+            }
+            if (u.includes('/ig_r2_media_1?fields=id,permalink')) {
+              return mockJson({ id: 'ig_r2_media_1', permalink: 'https://www.instagram.com/p/C_r2_verified/' });
+            }
+            throw new Error(`Unexpected R2 worker fetch URL: ${u}`);
+          });
+
+          await runSinglePollCycle(prisma, 'test-worker-r2', dispatchToLiveProvider);
+          assert.equal(rupaSignedProxyVerified, true);
+          const r2Published = await prisma.channelVariant.findUnique({ where: { id: r2VarId } });
+          assert.equal(r2Published?.status, 'PUBLISHED_AUTO');
+          assert.equal(r2Published?.externalPostId, 'ig_r2_media_1');
+          assert.equal(r2Published?.externalPostUrl, 'https://www.instagram.com/p/C_r2_verified/');
+
+          // T14: Verify Meta 9004 friendly message ("Instagram couldn’t download the image") & signed URL redaction
+          // for BOTH newly saved errors and previously stored legacy DB errors when displayed!
+          const fail9004Camp = await reqJson(redeployedUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/campaigns`, {
+            title: 'Instagram 9004 Error Sanitization Check',
+            coreIdea: 'Verify Meta 9004 returns friendly message and redacts signed URLs.',
+            variants: [
+              {
+                accountId: lwIgConnectedTest.id,
+                platformId: 'INSTAGRAM',
+                formatId: 'ig_single_image',
+                headline: 'IG 9004 Sanitization Test',
+                caption: 'Testing friendly 9004 wording and signed URL redaction.',
+                hashtags: [],
+                assetIds: [r2Asset.id],
+                scheduledFor: new Date(Date.now() - 30_000).toISOString(),
+                submitForApproval: true,
+              },
+            ],
+          });
+          assert.equal(fail9004Camp.status, 201);
+          const fail9004VarId = fail9004Camp.json.variants[0].id;
+          await reqJson(redeployedUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/variants/${fail9004VarId}/approve`);
+          await reqJson(redeployedUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/variants/${fail9004VarId}/queue`);
+
+          setWorkerFetchForTests(async (input) => {
+            const u = String(input);
+            if (u.includes('/17841400000999999/media')) {
+              return new Response(
+                JSON.stringify({
+                  error: {
+                    code: 9004,
+                    message:
+                      'Only photo or video can be accepted as media type https://dd5b2.r2.cloudflarestorage.com/rupa/workspaces/test.jpg?X-Amz-Signature=supersecretsig123&X-Amz-Credential=key',
+                  },
+                }),
+                { status: 400, headers: { 'Content-Type': 'application/json' } }
+              );
+            }
+            throw new Error(`Unexpected 9004 mock URL: ${u}`);
+          });
+
+          await runSinglePollCycle(prisma, 'test-worker-9004', dispatchToLiveProvider);
+          const failed9004Var = await prisma.channelVariant.findUnique({ where: { id: fail9004VarId } });
+          assert.equal(failed9004Var?.status, 'FAILED');
+          assert.equal(failed9004Var?.lastErrorCode, 'META_9004');
+          assert.equal(failed9004Var?.lastErrorDetail, 'Instagram couldn’t download the image');
+          const failed9004Job = await prisma.publishJob.findFirst({
+            where: { variantId: fail9004VarId },
+            orderBy: { createdAt: 'desc' },
+          });
+          assert.equal(failed9004Job?.lastErrorMessage, 'Instagram couldn’t download the image');
+
+          // Simulate previously stored legacy DB errors containing raw Meta 9004 + R2/Rupa signed URLs
+          await prisma.channelVariant.update({
+            where: { id: fail9004VarId },
+            data: {
+              lastErrorCode: 'META_9004',
+              lastErrorDetail:
+                'Only photo or video can be accepted as media type: https://dd5b2.r2.cloudflarestorage.com/rupa/legacy.jpg?X-Amz-Signature=legacy_secret_r2_sig (Meta code 9004)',
             },
-          ],
-        });
-        assert.equal(r2Camp.status, 201);
-        const r2VarId = r2Camp.json.variants[0].id;
-        await reqJson(redeployedUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/variants/${r2VarId}/approve`);
-        const r2Queue = await reqJson(redeployedUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/variants/${r2VarId}/queue`);
-        assert.equal(r2Queue.status, 201);
+          });
+          await prisma.publishJob.update({
+            where: { id: failed9004Job!.id },
+            data: {
+              lastErrorCode: 'META_9004',
+              lastErrorMessage:
+                'Only photo or video can be accepted as media type: https://dd5b2.r2.cloudflarestorage.com/rupa/legacy.jpg?X-Amz-Signature=legacy_secret_r2_sig (Meta code 9004)',
+            },
+          });
+          // Also inject a non-9004 previously stored Facebook error with a Rupa signed URL to confirm URL redaction
+          const legacyFbJob = await prisma.publishJob.create({
+            data: {
+              workspaceId: lwWs.id,
+              variantId: lwFbScheduled.id,
+              accountId: lwFbTestAcc.id,
+              platformId: 'FACEBOOK',
+              expectedContentVersion: 1,
+              idempotencyKey: `legacy-redact-test-${Date.now()}`,
+              scheduledFor: new Date(),
+              nextAttemptAt: new Date(),
+              status: 'FAILED',
+              lastErrorCode: 'META_100',
+              lastErrorMessage:
+                'Graph rejected image at https://rupa.encif.com/api/media/signed/asset123/image.jpg?exp=1799999999&fmt=jpeg&sig=legacy_secret_rupa_sig',
+            },
+          });
 
-        let presignedR2ReadVerified = false;
-        setWorkerFetchForTests(async (input, init) => {
-          const u = String(input);
-          const bodyParams = new URLSearchParams(init?.body ? init.body.toString() : '');
-          if (u.includes('/17841400000999999/media') && !u.includes('media_publish')) {
-            const imgUrl = bodyParams.get('image_url') || '';
-            assert.ok(imgUrl.startsWith(`${r2Endpoint}/rupa-media-private/`), `Expected direct presigned R2 URL, got ${imgUrl}`);
-            assert.ok(imgUrl.includes('X-Amz-Signature='), 'Presigned R2 URL must include X-Amz-Signature');
-            assert.ok(imgUrl.includes('X-Amz-Expires=900'), 'Presigned R2 URL must be short-lived (900s)');
-            const dl = await fetch(imgUrl);
-            assert.equal(dl.status, 200);
-            assert.equal(dl.headers.get('content-type'), 'image/jpeg');
-            const dlSha = cryptoMod.createHash('sha256').update(Buffer.from(await dl.arrayBuffer())).digest('hex');
-            assert.equal(dlSha, jpegSha256);
-            presignedR2ReadVerified = true;
-            return mockJson({ id: 'ig_r2_container_1' });
-          }
-          if (u.includes('/ig_r2_container_1?fields=status_code')) {
-            return mockJson({ status_code: 'FINISHED' });
-          }
-          if (u.includes('/17841400000999999/media_publish')) {
-            return mockJson({ id: 'ig_r2_media_1' });
-          }
-          if (u.includes('/ig_r2_media_1?fields=id,permalink')) {
-            return mockJson({ id: 'ig_r2_media_1', permalink: 'https://www.instagram.com/p/C_r2_verified/' });
-          }
-          throw new Error(`Unexpected R2 worker fetch URL: ${u}`);
-        });
+          const sanitizedSnap = await reqJson(redeployedUrl, adminJar, 'GET', `/api/workspaces/${lwWs.id}/snapshot`);
+          assert.equal(sanitizedSnap.status, 200);
+          const snapBodyText = JSON.stringify(sanitizedSnap.json);
+          assert.ok(!snapBodyText.includes('legacy_secret_r2_sig'), 'Snapshot must redact stored R2 signed URLs');
+          assert.ok(!snapBodyText.includes('legacy_secret_rupa_sig'), 'Snapshot must redact stored Rupa signed URLs');
+          assert.ok(!snapBodyText.includes('supersecretsig123'), 'Snapshot must never contain new signed URLs');
+          assert.ok(!snapBodyText.includes('X-Amz-Signature'), 'Snapshot must never expose X-Amz-Signature');
 
-        await runSinglePollCycle(prisma, 'test-worker-r2', dispatchToLiveProvider);
-        assert.equal(presignedR2ReadVerified, true);
-        const r2Published = await prisma.channelVariant.findUnique({ where: { id: r2VarId } });
-        assert.equal(r2Published?.status, 'PUBLISHED_AUTO');
-        assert.equal(r2Published?.externalPostUrl, 'https://www.instagram.com/p/C_r2_verified/');
+          const snap9004Var = sanitizedSnap.json.variants.find((v: any) => v.id === fail9004VarId);
+          assert.equal(snap9004Var.lastErrorDetail, 'Instagram couldn’t download the image');
+          assert.equal(snap9004Var.queueHealth.actionableIssue, 'Instagram couldn’t download the image');
+          assert.equal(snap9004Var.queueHealth.latestJobErrorMessage, 'Instagram couldn’t download the image');
+
+          const snapFbJob = sanitizedSnap.json.publishJobs.find((j: any) => j.id === legacyFbJob.id);
+          assert.ok(snapFbJob.lastErrorMessage.includes('[redacted media URL]'));
+          assert.ok(!snapFbJob.lastErrorMessage.includes('legacy_secret_rupa_sig'));
+
+          pass(
+            'Instagram Single-Image Signed Proxy Delivery, Meta 9004 Friendly Error & Stored Signed-URL Redaction',
+            'Fresh R2 presigned GET=200 image/jpeg (0xFFD8) while bucket stayed 403 private; IG Single Image routed via /api/media/signed/:id/image.jpg (HEAD+GET=200 image/jpeg) and recorded externalPostId=ig_r2_media_1; Meta 9004 saved & displayed "Instagram couldn’t download the image"; previously stored R2 & Rupa signed URLs redacted from snapshot'
+          );
+        } finally {
+          if (prevAppUrlForR2 === undefined) delete process.env.APP_URL;
+          else process.env.APP_URL = prevAppUrlForR2;
+        }
 
         // 12E. Verify Local-to-R2 Migration: migrates readable local files & flags missing files for replacement!
         fs.writeFileSync(path.join(TEST_UPLOAD_DIR, 'legacy-readable.jpg'), jpegBytes);

@@ -47,6 +47,33 @@ interface CalendarAndQueueProps {
 
 type CalendarViewMode = 'month' | 'week' | 'list' | 'jobs';
 
+const SIGNED_URL_DISPLAY_REGEX =
+  /https?:\/\/[^\s"'<>)]*(?:X-Amz-Signature|X-Amz-Credential|X-Amz-Algorithm|X-Amz-Security-Token|r2\.cloudflarestorage\.com|\/api\/media\/signed\/|[?&]sig=|[?&]signature=|[?&]access_token=)[^\s"'<>)]*/gi;
+
+function sanitizeErrorForDisplay(
+  message: string | null | undefined,
+  platformId?: string | null,
+  errorCode?: string | null
+): string | null {
+  if (!message) return null;
+  const code = (errorCode || '').toUpperCase();
+  const lower = message.toLowerCase();
+  const isIg = !platformId || platformId.toUpperCase() === 'INSTAGRAM';
+  if (
+    isIg &&
+    (code.startsWith('META_9004') ||
+      code.startsWith('META_36001') ||
+      code === 'IG_CONTAINER_ERROR' ||
+      code === 'IG_CONTAINER_EXPIRED' ||
+      lower.includes('only photo or video can be accepted as media type') ||
+      lower.includes('media download has failed') ||
+      lower.includes('meta code 9004'))
+  ) {
+    return "Instagram couldn’t download the image";
+  }
+  return message.replace(SIGNED_URL_DISPLAY_REGEX, '[redacted media URL]');
+}
+
 function defaultFixForFlag(flag: ApiVariant['productionFlags'][number]): {
   fixLabel: string;
   fixTarget: 'media' | 'caption' | 'format' | 'schedule';
@@ -971,9 +998,13 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
                 </span>
               </div>
               <p className="text-xs text-zinc-200 break-words leading-relaxed">
-                {v.queueHealth?.actionableIssue ||
-                  v.lastErrorDetail ||
-                  v.queueHealth?.autoPublishUnsupportedReason}
+                {sanitizeErrorForDisplay(
+                  v.queueHealth?.actionableIssue ||
+                    v.lastErrorDetail ||
+                    v.queueHealth?.autoPublishUnsupportedReason,
+                  v.platformId,
+                  v.queueHealth?.latestJobErrorCode || v.lastErrorCode
+                )}
               </p>
               {v.lastAttemptAt && (
                 <p className="text-[11px] text-zinc-400">
@@ -1368,7 +1399,9 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
                         · Next attempt {formatDateTimeInTz(j.nextAttemptAt, tz)}
                       </p>
                       {j.lastErrorMessage && (
-                        <p className="text-[11px] text-rose-300 mt-1">{j.lastErrorMessage}</p>
+                        <p className="text-[11px] text-rose-300 mt-1 break-words">
+                          {sanitizeErrorForDisplay(j.lastErrorMessage, j.platformId, j.lastErrorCode)}
+                        </p>
                       )}
                     </div>
                   </div>

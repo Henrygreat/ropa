@@ -19,6 +19,7 @@ export interface AutoPublishSupportResult {
 function checkAssetDeliveryReadiness(
   asset: DispatchAssetSummary,
   requireJpeg: boolean,
+  platformId: PlatformId,
   baseUrlOverride?: string
 ): { ok: true } | { ok: false; code: string; reason: string } {
   if (asset.storageStatus === 'MISSING_REPLACEMENT_REQUIRED') {
@@ -28,8 +29,14 @@ function checkAssetDeliveryReadiness(
       reason: `Attached file "${asset.fileName}" is missing from storage and flagged for replacement. Upload a replacement file in Content Bank before scheduling.`,
     };
   }
+  const igUsesRupaProxy =
+    platformId === 'INSTAGRAM' &&
+    (process.env.INSTAGRAM_MEDIA_DELIVERY_MODE || 'rupa_signed_proxy').trim().toLowerCase() !==
+      'r2_presigned';
   const needsRupaProxy =
-    asset.storageBackend !== 'R2' || (requireJpeg && !isNativeJpegAsset(asset.mimeType, asset.fileName));
+    igUsesRupaProxy ||
+    asset.storageBackend !== 'R2' ||
+    (requireJpeg && !isNativeJpegAsset(asset.mimeType, asset.fileName));
   if (needsRupaProxy) {
     const urlCheck = validatePublicHttpsAppUrl(baseUrlOverride);
     if (!urlCheck.ok) {
@@ -68,7 +75,12 @@ export function evaluateAutoPublishDispatchSupport(params: {
             'Instagram Reel auto-publishing requires 1 vertical MP4 video asset. Render and attach a video in Video Studio or attach an MP4 in Edit Draft.',
         };
       }
-      const delivery = checkAssetDeliveryReadiness(videoAssets[0], false, baseUrlOverride);
+      const delivery = checkAssetDeliveryReadiness(
+        videoAssets[0],
+        false,
+        platformId,
+        baseUrlOverride
+      );
       if (!delivery.ok) {
         return { supported: false, code: delivery.code, reason: delivery.reason };
       }
@@ -103,7 +115,12 @@ export function evaluateAutoPublishDispatchSupport(params: {
       };
     }
 
-    const delivery = checkAssetDeliveryReadiness(imageAssets[0], true, baseUrlOverride);
+    const delivery = checkAssetDeliveryReadiness(
+      imageAssets[0],
+      true,
+      platformId,
+      baseUrlOverride
+    );
     if (!delivery.ok) {
       return { supported: false, code: delivery.code, reason: delivery.reason };
     }
@@ -117,7 +134,12 @@ export function evaluateAutoPublishDispatchSupport(params: {
 
   if (platformId === 'FACEBOOK') {
     if (videoAssets.length > 0 && imageAssets.length === 0) {
-      const delivery = checkAssetDeliveryReadiness(videoAssets[0], false, baseUrlOverride);
+      const delivery = checkAssetDeliveryReadiness(
+        videoAssets[0],
+        false,
+        platformId,
+        baseUrlOverride
+      );
       if (!delivery.ok) {
         return { supported: false, code: delivery.code, reason: delivery.reason };
       }
@@ -128,7 +150,12 @@ export function evaluateAutoPublishDispatchSupport(params: {
       };
     }
     if (imageAssets.length > 0) {
-      const delivery = checkAssetDeliveryReadiness(imageAssets[0], false, baseUrlOverride);
+      const delivery = checkAssetDeliveryReadiness(
+        imageAssets[0],
+        false,
+        platformId,
+        baseUrlOverride
+      );
       if (!delivery.ok) {
         return { supported: false, code: delivery.code, reason: delivery.reason };
       }

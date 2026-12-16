@@ -77,6 +77,7 @@ export function createSignedMediaUrl(params: {
   workspaceId: string;
   ttlSeconds?: number;
   asJpeg?: boolean;
+  fileName?: string;
   baseUrlOverride?: string;
 }):
   | { ok: true; url: string; expiresAt: Date }
@@ -90,9 +91,16 @@ export function createSignedMediaUrl(params: {
   const fmt = params.asJpeg ? 'jpeg' : 'orig';
   const sig = computeSignature(params.assetId, params.workspaceId, exp, fmt);
 
+  const ext = params.asJpeg
+    ? '.jpg'
+    : path.extname(params.fileName || '').replace(/[^a-zA-Z0-9.]/g, '').toLowerCase() || '.bin';
+  const fileHint = params.asJpeg ? 'image.jpg' : `media${ext}`;
+
   const url = `${baseCheck.baseUrl}/api/media/signed/${encodeURIComponent(
     params.assetId
-  )}?exp=${encodeURIComponent(exp)}&fmt=${encodeURIComponent(fmt)}&sig=${encodeURIComponent(sig)}`;
+  )}/${encodeURIComponent(fileHint)}?exp=${encodeURIComponent(exp)}&fmt=${encodeURIComponent(
+    fmt
+  )}&sig=${encodeURIComponent(sig)}`;
 
   return { ok: true, url, expiresAt: new Date(expMs) };
 }
@@ -125,25 +133,14 @@ export function verifySignedMediaParams(params: {
 
 /**
  * Prepares an image buffer (loaded from Cloudflare R2 or local disk) as a Meta-compliant baseline sRGB JPEG.
- * Instagram Graph API strictly requires JPEG for feed image_url containers (PNG returns error 36001).
+ * Always normalizes orientation, colorspace (sRGB), and baseline encoding (non-progressive) so Instagram
+ * Graph API accepts both PNG/WebP conversions and camera/design JPEGs cleanly without 9004 / 36001 errors.
  */
 export async function convertBufferToJpeg(params: {
   raw: Buffer;
   mimeType: string | null;
   fileName?: string;
 }): Promise<{ buffer: Buffer; mimeType: 'image/jpeg' }> {
-  const ext = path.extname(params.fileName || '').toLowerCase();
-  const isAlreadyJpeg =
-    params.mimeType === 'image/jpeg' ||
-    params.mimeType === 'image/jpg' ||
-    ext === '.jpg' ||
-    ext === '.jpeg';
-
-  // Verify magic bytes (0xFF 0xD8) when claiming JPEG; re-encode PNG/WebP/others via sharp
-  if (isAlreadyJpeg && params.raw.length >= 2 && params.raw[0] === 0xff && params.raw[1] === 0xd8) {
-    return { buffer: params.raw, mimeType: 'image/jpeg' };
-  }
-
   const converted = await sharp(params.raw)
     .rotate()
     .flatten({ background: '#ffffff' })

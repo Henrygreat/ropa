@@ -16,6 +16,7 @@
     "prisma:generate": "prisma generate",
     "prisma:migrate:deploy": "prisma migrate deploy",
     "media:migrate:r2": "tsx server/scripts/migrateMediaToR2.ts",
+    "media:verify:r2": "tsx server/scripts/verifyR2SignedUrl.ts",
     "bootstrap:admin": "tsx server/scripts/bootstrapAdmin.ts",
     "test:e2e": "tsx tests/e2e.verify.ts",
     "preview": "vite preview --port 4173 --host 127.0.0.1"

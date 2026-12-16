@@ -12,6 +12,7 @@ import {
   DispatchAssetSummary,
   evaluateAutoPublishDispatchSupport,
 } from '../server/publishSupport.js';
+import { sanitizePublishError } from '../server/errorSanitizer.js';
 
 const prisma = new PrismaClient();
 const WORKER_ID = process.env.WORKER_ID || `rupa-worker-${os.hostname()}-${process.pid}`;
@@ -83,24 +84,34 @@ const META_TRANSIENT_ERROR_CODES = new Set([1, 2, 4, 17, 32, 341, 613, 2207001, 
 function classifyMetaFailure(
   status: number,
   error?: { message?: string; code?: number; error_subcode?: number; error_user_msg?: string },
-  fallbackLabel = 'Meta Graph API rejected publish request'
+  fallbackLabel = 'Meta Graph API rejected publish request',
+  platformId?: PlatformId
 ): ProviderDispatchOutcome {
   const code = error?.code;
   const subcode = error?.error_subcode;
-  const detail = error?.error_user_msg || error?.message || fallbackLabel;
+  const rawDetail = error?.error_user_msg || error?.message || fallbackLabel;
   const codeTag = code ? `META_${code}${subcode ? `_${subcode}` : ''}` : `HTTP_${status}`;
+  const rawCombined = `${rawDetail} (Meta code ${code ?? status})`;
+  const safeMessage =
+    sanitizePublishError({
+      platformId,
+      errorCode: codeTag,
+      errorMessage: rawCombined,
+      metaCode: code,
+      metaSubcode: subcode,
+    }) || fallbackLabel;
 
   if (status === 429 || status >= 500 || (code !== undefined && META_TRANSIENT_ERROR_CODES.has(code))) {
     return {
       kind: 'transient_failure',
       errorCode: codeTag,
-      errorMessage: `${detail} (Meta code ${code ?? status})`,
+      errorMessage: safeMessage,
     };
   }
   return {
     kind: 'permanent_failure',
     errorCode: codeTag,
-    errorMessage: `${detail} (Meta code ${code ?? status})`,
+    errorMessage: safeMessage,
   };
 }
 
@@ -245,6 +256,7 @@ export async function dispatchToLiveProvider(
           storageKey: support.primaryVideoAsset.storageKey,
           mimeType: support.primaryVideoAsset.mimeType,
           fileName: support.primaryVideoAsset.fileName,
+          platformId: params.platformId,
           requireJpeg: false,
           ttlSeconds: 900,
         });
@@ -272,7 +284,8 @@ export async function dispatchToLiveProvider(
           return classifyMetaFailure(
             vidRes.status,
             vidRes.json.error,
-            'Facebook Page video publish failed'
+            'Facebook Page video publish failed',
+            'FACEBOOK'
           );
         }
         return {
@@ -290,6 +303,7 @@ export async function dispatchToLiveProvider(
           storageKey: support.primaryImageAsset.storageKey,
           mimeType: support.primaryImageAsset.mimeType,
           fileName: support.primaryImageAsset.fileName,
+          platformId: params.platformId,
           requireJpeg: false,
           ttlSeconds: 900,
         });
@@ -321,7 +335,8 @@ export async function dispatchToLiveProvider(
           return classifyMetaFailure(
             photoRes.status,
             photoRes.json.error,
-            'Facebook Page photo publish failed'
+            'Facebook Page photo publish failed',
+            'FACEBOOK'
           );
         }
 
@@ -386,7 +401,8 @@ export async function dispatchToLiveProvider(
       return classifyMetaFailure(
         feedRes.status,
         feedRes.json.error,
-        'Facebook Page feed publish failed'
+        'Facebook Page feed publish failed',
+        'FACEBOOK'
       );
     }
 
@@ -409,8 +425,10 @@ export async function dispatchToLiveProvider(
       const isReelVideo = Boolean(support.primaryVideoAsset);
       const targetAsset = support.primaryVideoAsset || support.primaryImageAsset!;
 
-      // Issue short-lived HTTPS download URL (direct presigned private R2 URL for native JPEG / MP4,
-      // or Rupa HMAC-signed HTTPS JPEG transcode URL when converting PNG/WebP for Instagram)
+      // Issue short-lived HTTPS download URL.
+      // For Instagram, defaults to Rupa's signed HTTPS media proxy (`/api/media/signed/:id/image.jpg`)
+      // backed by private Cloudflare R2 so Meta's crawler gets clean 200 baseline JPEG on both HEAD & GET
+      // while R2 remains strictly private.
       const signed = await createProviderMediaDownloadUrl({
         assetId: targetAsset.id,
         workspaceId: params.workspaceId,
@@ -418,6 +436,7 @@ export async function dispatchToLiveProvider(
         storageKey: targetAsset.storageKey,
         mimeType: targetAsset.mimeType,
         fileName: targetAsset.fileName,
+        platformId: params.platformId,
         requireJpeg: !isReelVideo,
         ttlSeconds: 900,
       });
@@ -455,7 +474,8 @@ export async function dispatchToLiveProvider(
         return classifyMetaFailure(
           containerRes.status,
           containerRes.json.error,
-          'Instagram media container creation failed'
+          'Instagram media container creation failed',
+          'INSTAGRAM'
         );
       }
 
@@ -477,7 +497,8 @@ export async function dispatchToLiveProvider(
           return classifyMetaFailure(
             statusRes.status,
             statusRes.json.error,
-            'Failed checking Instagram media container status'
+            'Failed checking Instagram media container status',
+            'INSTAGRAM'
           );
         }
 
@@ -489,14 +510,20 @@ export async function dispatchToLiveProvider(
           break;
         }
         if (statusCode === 'ERROR' || statusCode === 'EXPIRED') {
-          const detail =
+          const rawDetail =
             typeof statusRes.json.status === 'string' && statusRes.json.status
               ? statusRes.json.status
-              : `Meta media container returned ${statusCode}. Confirm image is reachable at ${signed.url.split('?')[0]}, under 8MB, and within 4:5 to 1.91:1 aspect ratio.`;
+              : `Meta media container returned ${statusCode}.`;
+          const errorCode = `IG_CONTAINER_${statusCode}`;
           return {
             kind: 'permanent_failure',
-            errorCode: `IG_CONTAINER_${statusCode}`,
-            errorMessage: detail,
+            errorCode,
+            errorMessage:
+              sanitizePublishError({
+                platformId: 'INSTAGRAM',
+                errorCode,
+                errorMessage: rawDetail,
+              }) || "Instagram couldn’t download the image",
           };
         }
 
@@ -532,7 +559,8 @@ export async function dispatchToLiveProvider(
         return classifyMetaFailure(
           publishRes.status,
           publishRes.json.error,
-          'Instagram media_publish failed'
+          'Instagram media_publish failed',
+          'INSTAGRAM'
         );
       }
 
@@ -808,6 +836,12 @@ export async function processClaimedJob(
     return { finalStatus: 'SUCCEEDED' };
   }
 
+  const sanitizedOutcomeMessage = sanitizePublishError({
+    platformId: variant.platformId,
+    errorCode: outcome.errorCode,
+    errorMessage: outcome.errorMessage,
+  });
+
   if (outcome.kind === 'uncertain_outcome') {
     await db.$transaction([
       db.publishJob.update({
@@ -816,7 +850,7 @@ export async function processClaimedJob(
           status: 'NEEDS_RECONCILIATION',
           uncertainOutcome: true,
           lastErrorCode: outcome.errorCode,
-          lastErrorMessage: outcome.errorMessage,
+          lastErrorMessage: sanitizedOutcomeMessage,
           lockedAt: null,
           lockedBy: null,
         },
@@ -828,17 +862,17 @@ export async function processClaimedJob(
           lastAttemptAt: new Date(),
           attemptCount: { increment: 1 },
           lastErrorCode: outcome.errorCode,
-          lastErrorDetail: outcome.errorMessage,
+          lastErrorDetail: sanitizedOutcomeMessage,
         },
       }),
     ]);
-    return { finalStatus: 'NEEDS_RECONCILIATION', reason: outcome.errorMessage };
+    return { finalStatus: 'NEEDS_RECONCILIATION', reason: sanitizedOutcomeMessage || undefined };
   }
 
   if (outcome.kind === 'transient_failure' && job.attempts < job.maxAttempts) {
     const backoffSeconds = Math.min(3600, Math.pow(2, job.attempts) * 30);
     const nextAttemptAt = new Date(Date.now() + backoffSeconds * 1000);
-    const retryMsg = `${outcome.errorMessage} (retry ${job.attempts}/${job.maxAttempts} at ${nextAttemptAt.toISOString()})`;
+    const retryMsg = `${sanitizedOutcomeMessage || 'Temporary provider error'} (retry ${job.attempts}/${job.maxAttempts} at ${nextAttemptAt.toISOString()})`;
     await db.$transaction([
       db.publishJob.update({
         where: { id: job.id },
@@ -861,7 +895,7 @@ export async function processClaimedJob(
         },
       }),
     ]);
-    return { finalStatus: 'RETRY_SCHEDULED', reason: outcome.errorMessage };
+    return { finalStatus: 'RETRY_SCHEDULED', reason: sanitizedOutcomeMessage || undefined };
   }
 
   // Permanent failure or retries exhausted
@@ -871,7 +905,7 @@ export async function processClaimedJob(
       data: {
         status: 'FAILED',
         lastErrorCode: outcome.errorCode,
-        lastErrorMessage: outcome.errorMessage,
+        lastErrorMessage: sanitizedOutcomeMessage,
         lockedAt: null,
         lockedBy: null,
       },
@@ -883,11 +917,11 @@ export async function processClaimedJob(
         lastAttemptAt: new Date(),
         attemptCount: { increment: 1 },
         lastErrorCode: outcome.errorCode,
-        lastErrorDetail: outcome.errorMessage,
+        lastErrorDetail: sanitizedOutcomeMessage,
       },
     }),
   ]);
-  return { finalStatus: 'FAILED', reason: outcome.errorMessage };
+  return { finalStatus: 'FAILED', reason: sanitizedOutcomeMessage || undefined };
 }
 
 export async function runSinglePollCycle(

@@ -26,6 +26,7 @@ services:
       APP_ENV: ${APP_ENV:-production}
       APP_URL: ${APP_URL:-http://127.0.0.1:8080}
       PORT: 8080
+      ENABLE_EMBEDDED_WORKER: "false"
       DATABASE_URL: ${DATABASE_URL:-postgresql://rupa:changeme_local_only@postgres:5432/rupa_prod?schema=public}
       SESSION_SECRET: ${SESSION_SECRET:-replace_with_64_char_random_hex}
       TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:-replace_with_64_char_random_hex}
@@ -59,7 +60,9 @@ services:
     restart: unless-stopped
     environment:
       NODE_ENV: ${NODE_ENV:-production}
+      APP_URL: ${APP_URL:-http://127.0.0.1:8080}
       DATABASE_URL: ${DATABASE_URL:-postgresql://rupa:changeme_local_only@postgres:5432/rupa_prod?schema=public}
+      SESSION_SECRET: ${SESSION_SECRET:-replace_with_64_char_random_hex}
       TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:-replace_with_64_char_random_hex}
       WORKER_POLL_INTERVAL_MS: ${WORKER_POLL_INTERVAL_MS:-15000}
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-5}

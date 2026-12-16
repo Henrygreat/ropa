@@ -13,6 +13,8 @@ import {
 } from '../auth.js';
 import { resolveWorkspaceAccess } from '../rbac.js';
 import { evaluatePublishEligibility, PROVIDER_CATALOG } from '../oauthProviders.js';
+import { readAssetAsJpegBuffer, verifySignedMediaParams } from '../mediaSigning.js';
+import { evaluateAutoPublishDispatchSupport } from '../publishSupport.js';
 import { validateVariantServerSide } from '../variantValidation.js';
 
 export const workspacesAndContentRouter = Router();
@@ -355,6 +357,97 @@ workspacesAndContentRouter.get(
         eligibility: evaluatePublishEligibility(acc),
       }));
 
+      const latestWorker = workerHeartbeats[0] || null;
+      const pollIntervalMs = Number(process.env.WORKER_POLL_INTERVAL_MS || 15000);
+      const workerHealthy = latestWorker
+        ? Date.now() - latestWorker.lastPollAt.getTime() < Math.max(60000, pollIntervalMs * 4) &&
+          latestWorker.status === 'healthy'
+        : false;
+      const workerStatus = latestWorker
+        ? {
+            healthy: workerHealthy,
+            status: workerHealthy ? 'healthy' : latestWorker.status === 'healthy' ? 'stale' : latestWorker.status,
+            workerId: latestWorker.workerId,
+            lastPollAt: latestWorker.lastPollAt,
+            lastError: latestWorker.lastError,
+            jobsProcessed: latestWorker.jobsProcessed,
+          }
+        : {
+            healthy: false,
+            status: 'no_heartbeat_recorded',
+            workerId: null,
+            lastPollAt: null,
+            lastError: 'No publishing worker heartbeat has been recorded in PostgreSQL.',
+            jobsProcessed: 0,
+          };
+
+      const assetById = new Map(assets.map((a) => [a.id, a]));
+      const variantsWithHealth = variants.map((v) => {
+        const attached = v.assetIds
+          .map((id) => assetById.get(id))
+          .filter((a): a is NonNullable<typeof a> => Boolean(a));
+        const autoPublishSupport = evaluateAutoPublishDispatchSupport({
+          platformId: v.platformId,
+          formatId: v.formatId,
+          attachedAssets: attached,
+        });
+        const latestJob = v.publishJobs[0] || null;
+        const activeJob =
+          v.publishJobs.find(
+            (j) =>
+              (j.status === 'QUEUED' || j.status === 'RETRY_SCHEDULED' || j.status === 'CLAIMED') &&
+              j.expectedContentVersion === v.contentVersion
+          ) || null;
+        const isOrphanedScheduled = v.status === 'SCHEDULED' && !activeJob;
+        const isOverdue =
+          v.status === 'SCHEDULED' && new Date(v.scheduledFor).getTime() < Date.now() - 60_000;
+
+        let actionableIssue: string | null = null;
+        if (v.status === 'FAILED') {
+          actionableIssue =
+            v.lastErrorDetail ||
+            latestJob?.lastErrorMessage ||
+            'Publishing failed. Inspect the error details, fix the issue, or switch to Manual Handoff.';
+        } else if (latestJob?.status === 'NEEDS_RECONCILIATION') {
+          actionableIssue =
+            latestJob.lastErrorMessage ||
+            'Provider response timed out during publish. Check the destination account before retrying to avoid duplicate posts.';
+        } else if (isOrphanedScheduled) {
+          actionableIssue =
+            latestJob?.lastErrorMessage ||
+            'Marked Scheduled without an active publishing job. Review the draft and re-queue Auto-Publish or use Manual Handoff.';
+        } else if (activeJob?.status === 'RETRY_SCHEDULED') {
+          actionableIssue =
+            activeJob.lastErrorMessage ||
+            `Temporary provider error; automatic retry scheduled for ${activeJob.nextAttemptAt.toISOString()}.`;
+        } else if (isOverdue && !workerHealthy) {
+          actionableIssue =
+            'Scheduled time has passed, but the background publishing worker is offline (no recent worker heartbeat in PostgreSQL). Start/verify the worker service in Coolify.';
+        } else if (isOverdue && activeJob) {
+          actionableIssue =
+            'Scheduled time has passed and the job is waiting for worker pickup. Check worker health and logs.';
+        }
+
+        return {
+          ...v,
+          queueHealth: {
+            hasActiveJob: Boolean(activeJob),
+            activeJobId: activeJob?.id || null,
+            activeJobStatus: activeJob?.status || null,
+            latestJobStatus: latestJob?.status || null,
+            latestJobErrorCode: latestJob?.lastErrorCode || v.lastErrorCode || null,
+            latestJobErrorMessage: latestJob?.lastErrorMessage || v.lastErrorDetail || null,
+            isOrphanedScheduled,
+            isOverdue,
+            workerHealthy,
+            autoPublishSupported: autoPublishSupport.supported,
+            autoPublishUnsupportedCode: autoPublishSupport.code || null,
+            autoPublishUnsupportedReason: autoPublishSupport.reason || null,
+            actionableIssue,
+          },
+        };
+      });
+
       return res.json({
         workspace,
         permissions: req.workspacePerms,
@@ -364,10 +457,11 @@ workspacesAndContentRouter.get(
           downloadUrl: `/api/media/${a.id}/file`,
         })),
         campaigns,
-        variants,
+        variants: variantsWithHealth,
         publishJobs,
         interactions,
         workerHeartbeats,
+        workerStatus,
         reportingStatus: {
           mode: workspace.isDemo ? 'demo_environment' : 'production_postgresql',
           liveMetricsSyncedCount: variants.filter((v) => v.metrics.length > 0).length,
@@ -463,6 +557,72 @@ workspacesAndContentRouter.post(
     }
   }
 );
+
+// Short-lived HMAC-SHA256 signed public media fetch endpoint for Meta Graph API container/photo ingestion.
+// Requires a valid unexpired signature bound to assetId + workspaceId; never requires user session cookies.
+workspacesAndContentRouter.get('/media/signed/:assetId', async (req, res, next) => {
+  try {
+    const assetId = req.params.assetId;
+    const exp = typeof req.query.exp === 'string' ? req.query.exp : '';
+    const fmt = typeof req.query.fmt === 'string' ? req.query.fmt : 'orig';
+    const sig = typeof req.query.sig === 'string' ? req.query.sig : '';
+
+    const asset = await prisma.contentAsset.findUnique({
+      where: { id: assetId },
+    });
+    if (!asset || (asset.mediaType !== 'IMAGE' && asset.mediaType !== 'VIDEO')) {
+      return res.status(404).json({ error: 'Media asset not found.' });
+    }
+
+    const verified = verifySignedMediaParams({
+      assetId: asset.id,
+      workspaceId: asset.workspaceId,
+      exp,
+      fmt,
+      sig,
+    });
+    if (!verified.valid) {
+      return res.status(403).json({ error: verified.reason || 'Invalid or expired media signature.' });
+    }
+
+    const fullPath = path.join(UPLOAD_DIR, path.basename(asset.storageKey));
+    if (!fs.existsSync(fullPath)) {
+      return res.status(404).json({ error: 'Stored media file missing on disk.' });
+    }
+
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Cache-Control', 'private, max-age=300');
+
+    if (fmt === 'jpeg' && asset.mediaType === 'IMAGE') {
+      try {
+        const converted = await readAssetAsJpegBuffer({
+          fullPath,
+          mimeType: asset.mimeType,
+        });
+        res.setHeader('Content-Type', converted.mimeType);
+        res.setHeader('Content-Length', String(converted.buffer.length));
+        res.setHeader(
+          'Content-Disposition',
+          `inline; filename="${asset.fileName.replace(/\.[^.]+$/, '').replace(/"/g, '')}.jpg"`
+        );
+        return res.status(200).send(converted.buffer);
+      } catch {
+        return res.status(422).json({
+          error:
+            'Image file could not be decoded into JPEG for Instagram publishing. Re-upload a valid JPEG or PNG image.',
+        });
+      }
+    }
+
+    if (asset.mimeType) {
+      res.setHeader('Content-Type', asset.mimeType);
+    }
+    res.setHeader('Content-Disposition', `inline; filename="${asset.fileName.replace(/"/g, '')}"`);
+    return res.sendFile(fullPath);
+  } catch (err) {
+    return next(err);
+  }
+});
 
 // Authenticated, workspace-RBAC-enforced file download (prevents cross-workspace media leakage)
 workspacesAndContentRouter.get('/media/:assetId/file', requireAuth, async (req, res, next) => {
@@ -781,6 +941,41 @@ workspacesAndContentRouter.patch(
           cancelledJobsCount = cancelled.count;
         }
 
+        const nextScheduledFor = parsed.data.scheduledFor
+          ? new Date(parsed.data.scheduledFor)
+          : existing.scheduledFor;
+        const safeScheduledFor = Number.isNaN(nextScheduledFor.getTime())
+          ? existing.scheduledFor
+          : nextScheduledFor;
+
+        // Prevent a variant from remaining SCHEDULED without an active PublishJob,
+        // and keep active PublishJob schedule in sync when only scheduledFor changes.
+        let effectiveExistingStatus = existing.status;
+        if (!contentChanged && existing.status === 'SCHEDULED') {
+          const activeJobs = await tx.publishJob.findMany({
+            where: {
+              variantId: existing.id,
+              status: { in: ['QUEUED', 'RETRY_SCHEDULED'] },
+              expectedContentVersion: existing.contentVersion,
+            },
+            select: { id: true },
+          });
+          if (activeJobs.length === 0) {
+            effectiveExistingStatus =
+              existing.encifApproved && existing.approvedVersion === existing.contentVersion
+                ? 'ENCIF_APPROVED'
+                : 'DRAFT';
+          } else if (parsed.data.scheduledFor) {
+            await tx.publishJob.updateMany({
+              where: { id: { in: activeJobs.map((j) => j.id) } },
+              data: {
+                scheduledFor: safeScheduledFor,
+                nextAttemptAt: safeScheduledFor,
+              },
+            });
+          }
+        }
+
         const nextStatus: VariantStatus = !validation.isValid
           ? 'NEEDS_PRODUCTION'
           : shouldRevokeApproval
@@ -791,11 +986,7 @@ workspacesAndContentRouter.patch(
           ? 'DRAFT'
           : contentChanged
           ? 'DRAFT'
-          : existing.status;
-
-        const nextScheduledFor = parsed.data.scheduledFor
-          ? new Date(parsed.data.scheduledFor)
-          : existing.scheduledFor;
+          : effectiveExistingStatus;
 
         const variant = await tx.channelVariant.update({
           where: { id: existing.id },
@@ -807,9 +998,7 @@ workspacesAndContentRouter.patch(
             targetUrl: parsed.data.targetUrl !== undefined ? parsed.data.targetUrl || null : existing.targetUrl,
             formatId: validation.format.id,
             assetIds: attachedAssets.map((a) => a.id),
-            scheduledFor: Number.isNaN(nextScheduledFor.getTime())
-              ? existing.scheduledFor
-              : nextScheduledFor,
+            scheduledFor: safeScheduledFor,
             productionFlags: validation.flags as unknown as object,
             contentVersion: nextVersion,
             approvedVersion: shouldRevokeApproval ? null : existing.approvedVersion,
@@ -1007,76 +1196,6 @@ workspacesAndContentRouter.post(
   }
 );
 
-// --- Archive Unpublished Draft (removes obsolete entries cleanly from active queue) ---
-
-workspacesAndContentRouter.post(
-  '/workspaces/:workspaceId/variants/:variantId/archive',
-  requireAuth,
-  requireCsrf,
-  requireWorkspaceCapability('content:manage_drafts'),
-  async (req, res, next) => {
-    try {
-      const { workspaceId, variantId } = req.params;
-      const existing = await prisma.channelVariant.findFirst({
-        where: { id: variantId, workspaceId },
-      });
-      if (!existing) {
-        return res.status(404).json({ error: 'Draft variant not found in this workspace.' });
-      }
-      if (existing.status === 'PUBLISHED_AUTO' || existing.status === 'PUBLISHED_MANUAL') {
-        return res.status(409).json({
-          error: 'Published posts cannot be archived.',
-        });
-      }
-      if (existing.status === 'ARCHIVED') {
-        return res.json({ variant: existing, cancelledJobsCount: 0 });
-      }
-
-      const result = await prisma.$transaction(async (tx) => {
-        const cancelled = await tx.publishJob.updateMany({
-          where: {
-            variantId: existing.id,
-            status: { in: ['QUEUED', 'RETRY_SCHEDULED'] },
-          },
-          data: {
-            status: 'CANCELLED',
-            lastErrorCode: 'VARIANT_ARCHIVED',
-            lastErrorMessage: `Cancelled automatically when draft was archived by ${req.authUser!.name}.`,
-          },
-        });
-
-        const variant = await tx.channelVariant.update({
-          where: { id: existing.id },
-          data: {
-            status: 'ARCHIVED',
-            encifApproved: false,
-            approvedVersion: null,
-            encifApprovedBy: null,
-            encifApprovedAt: null,
-            approvedByUserId: null,
-          },
-        });
-
-        await tx.variantComment.create({
-          data: {
-            variantId: existing.id,
-            workspaceId,
-            authorUserId: req.authUser!.id,
-            kind: 'APPROVAL_AUDIT',
-            body: `Draft archived by ${req.authUser!.name} and removed from the active queue (${cancelled.count} queued job(s) cancelled).`,
-          },
-        });
-
-        return { variant, cancelledJobsCount: cancelled.count };
-      });
-
-      return res.json(result);
-    } catch (err) {
-      return next(err);
-    }
-  }
-);
-
 // --- Durable Job Queueing (ENCIF Admin or explicitly permitted Account Manager; Client Reviewer 403) ---
 
 workspacesAndContentRouter.post(
@@ -1099,6 +1218,43 @@ workspacesAndContentRouter.post(
           error: `Final ENCIF approval for current version v${variant.contentVersion} is required before queueing.`,
         });
       }
+      if (variant.status === 'ARCHIVED') {
+        return res.status(409).json({ error: 'Archived drafts cannot be queued for publishing.' });
+      }
+      if (variant.status === 'PUBLISHED_AUTO' || variant.status === 'PUBLISHED_MANUAL') {
+        return res.status(409).json({ error: 'This post is already published.' });
+      }
+
+      const attachedAssets = variant.assetIds.length
+        ? await prisma.contentAsset.findMany({
+            where: { workspaceId, id: { in: variant.assetIds } },
+            select: {
+              id: true,
+              mediaType: true,
+              aspectRatio: true,
+              hasLicensedAudio: true,
+              mimeType: true,
+              storageKey: true,
+              fileName: true,
+            },
+          })
+        : [];
+
+      const validation = validateVariantServerSide({
+        platformId: variant.platformId,
+        formatId: variant.formatId,
+        caption: variant.caption,
+        hashtags: variant.hashtags,
+        attachedAssets,
+      });
+      if (!validation.isValid) {
+        return res.status(409).json({
+          error: `Cannot schedule auto-publish until production blockers are resolved: ${validation.blockers
+            .map((b) => `${b.label} (${b.fixLabel})`)
+            .join('; ')}`,
+          blockers: validation.blockers,
+        });
+      }
 
       const eligibility = evaluatePublishEligibility(variant.account);
       if (!eligibility.eligibleForAutoPublish) {
@@ -1106,6 +1262,28 @@ workspacesAndContentRouter.post(
           error: `Cannot queue automatic publishing for ${variant.account.displayName}: ${eligibility.reasons.join(' ')}`,
           eligibility,
         });
+      }
+
+      const support = evaluateAutoPublishDispatchSupport({
+        platformId: variant.platformId,
+        formatId: variant.formatId,
+        attachedAssets,
+      });
+      if (!support.supported) {
+        return res.status(409).json({
+          error: support.reason || 'This format or channel is not supported for live auto-publishing.',
+          code: support.code,
+        });
+      }
+
+      if (support.requiresSignedMediaUrl && support.primaryImageAsset) {
+        const fullPath = path.join(UPLOAD_DIR, path.basename(support.primaryImageAsset.storageKey));
+        if (!fs.existsSync(fullPath)) {
+          return res.status(409).json({
+            error: `Cannot schedule auto-publish because attached image "${support.primaryImageAsset.fileName}" is missing on disk. Re-upload the image in Edit Draft.`,
+            code: 'MEDIA_FILE_MISSING_ON_DISK',
+          });
+        }
       }
 
       const scheduledFor = req.body?.scheduledFor
@@ -1116,11 +1294,37 @@ workspacesAndContentRouter.post(
       const idempotencyKey = `job:${variant.id}:v${variant.contentVersion}:${variant.accountId}`;
 
       const existingJob = await prisma.publishJob.findUnique({ where: { idempotencyKey } });
-      if (existingJob && existingJob.status !== 'CANCELLED' && existingJob.status !== 'FAILED') {
-        return res.status(200).json({
-          job: existingJob,
-          deduplicated: true,
-        });
+      if (existingJob) {
+        if (existingJob.status === 'SUCCEEDED') {
+          return res.status(409).json({
+            error: 'This approved version has already been published.',
+            job: existingJob,
+          });
+        }
+        if (existingJob.status === 'NEEDS_RECONCILIATION') {
+          return res.status(409).json({
+            error:
+              'A previous publish attempt had an uncertain network outcome. Verify whether the post appeared on the platform before editing or re-queueing to prevent duplicates.',
+            job: existingJob,
+          });
+        }
+        if (
+          existingJob.status === 'QUEUED' ||
+          existingJob.status === 'RETRY_SCHEDULED' ||
+          existingJob.status === 'CLAIMED'
+        ) {
+          // Ensure variant is cleanly synced to SCHEDULED only when an active job genuinely exists
+          if (variant.status !== 'SCHEDULED') {
+            await prisma.channelVariant.update({
+              where: { id: variant.id },
+              data: { status: 'SCHEDULED', scheduledFor: existingJob.scheduledFor },
+            });
+          }
+          return res.status(200).json({
+            job: existingJob,
+            deduplicated: true,
+          });
+        }
       }
 
       const result = await prisma.$transaction(async (tx) => {
@@ -1140,10 +1344,13 @@ workspacesAndContentRouter.post(
                 status: 'QUEUED' as PublishJobStatus,
                 scheduledFor: safeSchedule,
                 nextAttemptAt: safeSchedule,
+                attempts: 0,
                 expectedContentVersion: variant.contentVersion,
                 lastErrorCode: null,
                 lastErrorMessage: null,
                 uncertainOutcome: false,
+                lockedAt: null,
+                lockedBy: null,
               },
             })
           : await tx.publishJob.create({
@@ -1166,6 +1373,8 @@ workspacesAndContentRouter.post(
           data: {
             scheduledFor: safeSchedule,
             status: 'SCHEDULED',
+            lastErrorCode: null,
+            lastErrorDetail: null,
           },
         });
 

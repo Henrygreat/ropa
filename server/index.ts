@@ -10,6 +10,16 @@ import { authAndTeamRouter } from './routes/authAndTeam.js';
 import { workspacesAndContentRouter } from './routes/workspacesAndContent.js';
 import { channelsAndOAuthRouter } from './routes/channelsAndOAuth.js';
 import { studioRouter } from './routes/studio.js';
+import { startEmbeddedWorkerLoop } from '../worker/index.js';
+
+function getDeployedCommitSha(): string | null {
+  return (
+    process.env.GIT_COMMIT_SHA?.trim() ||
+    process.env.COOLIFY_COMMIT_SHA?.trim() ||
+    process.env.SOURCE_COMMIT?.trim() ||
+    null
+  );
+}
 
 export function createApp() {
   const app = express();
@@ -29,6 +39,8 @@ export function createApp() {
       status: 'ok',
       service: 'rupa-web-api',
       appEnv: process.env.APP_ENV || 'production',
+      commitSha: getDeployedCommitSha(),
+      embeddedWorkerEnabled: process.env.ENABLE_EMBEDDED_WORKER === 'true',
       timestamp: new Date().toISOString(),
     });
   });
@@ -50,6 +62,8 @@ export function createApp() {
       return res.status(200).json({
         status: 'ready',
         database: 'connected',
+        commitSha: getDeployedCommitSha(),
+        embeddedWorkerEnabled: process.env.ENABLE_EMBEDDED_WORKER === 'true',
         worker: latestWorker
           ? {
               workerId: latestWorker.workerId,
@@ -127,6 +141,11 @@ const isDirectRun =
 if (isDirectRun) {
   const port = Number(process.env.PORT || 8080);
   const app = createApp();
+  const stopEmbeddedWorker =
+    process.env.ENABLE_EMBEDDED_WORKER === 'true'
+      ? startEmbeddedWorkerLoop(prisma, 'web-embedded')
+      : null;
+
   const server = app.listen(port, '0.0.0.0', () => {
     console.log(
       JSON.stringify({
@@ -135,12 +154,14 @@ if (isDirectRun) {
         level: 'info',
         message: `Rupa web + API listening on port ${port}`,
         appEnv: process.env.APP_ENV || 'production',
+        embeddedWorkerEnabled: process.env.ENABLE_EMBEDDED_WORKER === 'true',
       })
     );
   });
 
   const shutdown = (signal: string) => {
     console.log(JSON.stringify({ ts: new Date().toISOString(), service: 'rupa-web-api', message: `Shutdown on ${signal}` }));
+    if (stopEmbeddedWorker) stopEmbeddedWorker();
     server.close(async () => {
       await prisma.$disconnect();
       process.exit(0);

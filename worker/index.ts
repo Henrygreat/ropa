@@ -1,15 +1,23 @@
 import 'dotenv/config';
+import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
-import { PrismaClient, PublishJob } from '@prisma/client';
+import path from 'node:path';
+import { PlatformId, PrismaClient, PublishJob } from '@prisma/client';
 import { decryptSecret } from '../server/crypto.js';
+import { createSignedMediaUrl } from '../server/mediaSigning.js';
 import { evaluatePublishEligibility } from '../server/oauthProviders.js';
+import {
+  DispatchAssetSummary,
+  evaluateAutoPublishDispatchSupport,
+} from '../server/publishSupport.js';
 
 const prisma = new PrismaClient();
 const WORKER_ID = process.env.WORKER_ID || `rupa-worker-${os.hostname()}-${process.pid}`;
 const POLL_INTERVAL_MS = Number(process.env.WORKER_POLL_INTERVAL_MS || 15000);
 const WORKER_CONCURRENCY = Math.max(1, Math.min(20, Number(process.env.WORKER_CONCURRENCY || 5)));
 const HEALTH_PORT = Number(process.env.WORKER_HEALTH_PORT || 8090);
+const UPLOAD_DIR = path.resolve(process.env.UPLOAD_DIR || './storage/uploads');
 
 let lastPollAt: Date | null = null;
 let lastSuccessAt: Date | null = null;
@@ -17,7 +25,27 @@ let lastError: string | null = null;
 let jobsProcessed = 0;
 let shuttingDown = false;
 
-function log(level: 'info' | 'warn' | 'error', message: string, meta: Record<string, unknown> = {}) {
+// Injectable fetch hook strictly for NODE_ENV === 'test' deterministic live-provider pipeline tests
+let testWorkerFetchOverride: typeof fetch | null = null;
+export function setWorkerFetchForTests(fn: typeof fetch | null) {
+  if (process.env.NODE_ENV !== 'test') {
+    throw new Error('setWorkerFetchForTests may only be used when NODE_ENV === "test".');
+  }
+  testWorkerFetchOverride = fn;
+}
+
+function getWorkerFetch(): typeof fetch {
+  if (process.env.NODE_ENV === 'test' && testWorkerFetchOverride) {
+    return testWorkerFetchOverride;
+  }
+  return fetch;
+}
+
+function log(
+  level: 'info' | 'warn' | 'error',
+  message: string,
+  meta: Record<string, unknown> = {}
+) {
   console.log(
     JSON.stringify({
       ts: new Date().toISOString(),
@@ -30,6 +58,18 @@ function log(level: 'info' | 'warn' | 'error', message: string, meta: Record<str
   );
 }
 
+export interface ProviderDispatchParams {
+  workspaceId: string;
+  platformId: PlatformId;
+  formatId: string;
+  externalAccountId: string | null;
+  accessToken: string;
+  caption: string;
+  hashtags: string[];
+  targetUrl: string | null;
+  attachedAssets: DispatchAssetSummary[];
+}
+
 export interface ProviderDispatchOutcome {
   kind: 'succeeded' | 'transient_failure' | 'uncertain_outcome' | 'permanent_failure';
   externalPostId?: string;
@@ -38,28 +78,96 @@ export interface ProviderDispatchOutcome {
   errorMessage?: string;
 }
 
+const META_TRANSIENT_ERROR_CODES = new Set([1, 2, 4, 17, 32, 341, 613, 2207001, 2207003, 2207032]);
+
+function classifyMetaFailure(
+  status: number,
+  error?: { message?: string; code?: number; error_subcode?: number; error_user_msg?: string },
+  fallbackLabel = 'Meta Graph API rejected publish request'
+): ProviderDispatchOutcome {
+  const code = error?.code;
+  const subcode = error?.error_subcode;
+  const detail = error?.error_user_msg || error?.message || fallbackLabel;
+  const codeTag = code ? `META_${code}${subcode ? `_${subcode}` : ''}` : `HTTP_${status}`;
+
+  if (status === 429 || status >= 500 || (code !== undefined && META_TRANSIENT_ERROR_CODES.has(code))) {
+    return {
+      kind: 'transient_failure',
+      errorCode: codeTag,
+      errorMessage: `${detail} (Meta code ${code ?? status})`,
+    };
+  }
+  return {
+    kind: 'permanent_failure',
+    errorCode: codeTag,
+    errorMessage: `${detail} (Meta code ${code ?? status})`,
+  };
+}
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchJsonSafe(
+  httpFetch: typeof fetch,
+  url: string,
+  init: RequestInit
+): Promise<{ ok: boolean; status: number; json: Record<string, any>; rawText: string }> {
+  const res = await httpFetch(url, init);
+  const rawText = await res.text();
+  let json: Record<string, any> = {};
+  try {
+    json = rawText ? (JSON.parse(rawText) as Record<string, any>) : {};
+  } catch {
+    json = {};
+  }
+  return { ok: res.ok, status: res.status, json, rawText };
+}
+
 /**
  * Dispatches a single approved post to the real provider API using the decrypted server-side token.
  * Distinguishes:
- * - succeeded: confirmed provider post ID
- * - transient_failure: HTTP 429 / 5xx before acceptance (safe for exponential backoff retry)
- * - uncertain_outcome: network timeout/abort after request sent (flags NEEDS_RECONCILIATION — never blindly retries!)
- * - permanent_failure: HTTP 400/401/403 validation or auth failure
+ * - succeeded: confirmed provider post ID & permalink (when exposed)
+ * - transient_failure: HTTP 429 / 5xx / transient Meta error before final publish (safe exponential backoff retry)
+ * - uncertain_outcome: network timeout/abort during final publish call (flags NEEDS_RECONCILIATION — never blindly retries!)
+ * - permanent_failure: HTTP 400/401/403 validation, missing media, unsupported format, or auth failure
  */
-async function dispatchToLiveProvider(params: {
-  platformId: string;
-  externalAccountId: string | null;
-  accessToken: string;
-  caption: string;
-  hashtags: string[];
-  targetUrl: string | null;
-}): Promise<ProviderDispatchOutcome> {
+export async function dispatchToLiveProvider(
+  params: ProviderDispatchParams
+): Promise<ProviderDispatchOutcome> {
   const fullCommentary = `${params.caption}${
     params.hashtags.length ? `\n\n${params.hashtags.join(' ')}` : ''
   }`;
+  const httpFetch = getWorkerFetch();
+
+  const support = evaluateAutoPublishDispatchSupport({
+    platformId: params.platformId,
+    formatId: params.formatId,
+    attachedAssets: params.attachedAssets,
+  });
+  if (!support.supported) {
+    return {
+      kind: 'permanent_failure',
+      errorCode: support.code || 'UNSUPPORTED_AUTO_PUBLISH_FORMAT',
+      errorMessage: support.reason || `Auto-publishing is not supported for ${params.platformId} (${params.formatId}).`,
+    };
+  }
+
+  // Verify required local media file exists on disk before calling Meta
+  if (support.requiresSignedMediaUrl && support.primaryImageAsset) {
+    const filePath = path.join(UPLOAD_DIR, path.basename(support.primaryImageAsset.storageKey));
+    if (!fs.existsSync(filePath)) {
+      return {
+        kind: 'permanent_failure',
+        errorCode: 'MEDIA_FILE_MISSING_ON_DISK',
+        errorMessage: `Attached media file "${support.primaryImageAsset.fileName}" is missing from UPLOAD_DIR (${UPLOAD_DIR}). Confirm web and worker share the same persistent uploads volume.`,
+      };
+    }
+  }
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 20000);
+  const timeout = setTimeout(() => controller.abort(), 30000);
+  let publishAttemptStarted = false;
 
   try {
     if (params.platformId === 'LINKEDIN') {
@@ -70,7 +178,8 @@ async function dispatchToLiveProvider(params: {
           errorMessage: 'LinkedIn account has no verified author URN.',
         };
       }
-      const res = await fetch('https://api.linkedin.com/rest/posts', {
+      publishAttemptStarted = true;
+      const res = await httpFetch('https://api.linkedin.com/rest/posts', {
         method: 'POST',
         signal: controller.signal,
         headers: {
@@ -123,46 +232,280 @@ async function dispatchToLiveProvider(params: {
           errorMessage: 'Facebook account has no verified Page ID.',
         };
       }
+
+      if (support.primaryImageAsset) {
+        const signed = createSignedMediaUrl({
+          assetId: support.primaryImageAsset.id,
+          workspaceId: params.workspaceId,
+          ttlSeconds: 900,
+          asJpeg: false,
+        });
+        if (!signed.ok) {
+          return {
+            kind: 'permanent_failure',
+            errorCode: signed.errorCode,
+            errorMessage: signed.errorMessage,
+          };
+        }
+
+        const photoCaption = params.targetUrl
+          ? `${fullCommentary}\n\n${params.targetUrl}`
+          : fullCommentary;
+        const form = new URLSearchParams({
+          url: signed.url,
+          caption: photoCaption,
+          published: 'true',
+          access_token: params.accessToken,
+        });
+        publishAttemptStarted = true;
+        const photoRes = await fetchJsonSafe(
+          httpFetch,
+          `https://graph.facebook.com/v21.0/${encodeURIComponent(params.externalAccountId)}/photos`,
+          { method: 'POST', body: form, signal: controller.signal }
+        );
+        const postId = String(photoRes.json.post_id || photoRes.json.id || '');
+        if (!photoRes.ok || !postId) {
+          return classifyMetaFailure(
+            photoRes.status,
+            photoRes.json.error,
+            'Facebook Page photo publish failed'
+          );
+        }
+
+        // Best-effort permalink lookup so Calendar & Queue shows the canonical View Live Post link
+        let permalinkUrl = `https://www.facebook.com/${postId}`;
+        try {
+          const linkRes = await fetchJsonSafe(
+            httpFetch,
+            `https://graph.facebook.com/v21.0/${encodeURIComponent(
+              postId
+            )}?fields=permalink_url&access_token=${encodeURIComponent(params.accessToken)}`,
+            { method: 'GET', signal: controller.signal }
+          );
+          if (linkRes.ok && typeof linkRes.json.permalink_url === 'string') {
+            permalinkUrl = linkRes.json.permalink_url;
+          }
+        } catch {
+          // Non-fatal: keep fallback Facebook post URL
+        }
+
+        return {
+          kind: 'succeeded',
+          externalPostId: postId,
+          externalPostUrl: permalinkUrl,
+        };
+      }
+
       const form = new URLSearchParams({
         message: fullCommentary,
         access_token: params.accessToken,
       });
       if (params.targetUrl) form.set('link', params.targetUrl);
-      const res = await fetch(
+      publishAttemptStarted = true;
+      const feedRes = await fetchJsonSafe(
+        httpFetch,
         `https://graph.facebook.com/v21.0/${encodeURIComponent(params.externalAccountId)}/feed`,
         { method: 'POST', body: form, signal: controller.signal }
       );
-      const json = (await res.json()) as { id?: string; error?: { message?: string; code?: number } };
-      if (res.ok && json.id) {
+      if (feedRes.ok && typeof feedRes.json.id === 'string') {
+        const postId = feedRes.json.id;
+        let permalinkUrl = `https://www.facebook.com/${postId}`;
+        try {
+          const linkRes = await fetchJsonSafe(
+            httpFetch,
+            `https://graph.facebook.com/v21.0/${encodeURIComponent(
+              postId
+            )}?fields=permalink_url&access_token=${encodeURIComponent(params.accessToken)}`,
+            { method: 'GET', signal: controller.signal }
+          );
+          if (linkRes.ok && typeof linkRes.json.permalink_url === 'string') {
+            permalinkUrl = linkRes.json.permalink_url;
+          }
+        } catch {
+          // Non-fatal
+        }
         return {
           kind: 'succeeded',
-          externalPostId: json.id,
-          externalPostUrl: `https://www.facebook.com/${json.id}`,
+          externalPostId: postId,
+          externalPostUrl: permalinkUrl,
         };
       }
-      if (res.status === 429 || res.status >= 500) {
+      return classifyMetaFailure(
+        feedRes.status,
+        feedRes.json.error,
+        'Facebook Page feed publish failed'
+      );
+    }
+
+    if (params.platformId === 'INSTAGRAM') {
+      if (!params.externalAccountId) {
+        return {
+          kind: 'permanent_failure',
+          errorCode: 'MISSING_IG_ACCOUNT_ID',
+          errorMessage: 'Instagram account has no verified Instagram Business/Creator User ID.',
+        };
+      }
+      if (!support.primaryImageAsset) {
+        return {
+          kind: 'permanent_failure',
+          errorCode: 'MISSING_IMAGE_ASSET',
+          errorMessage: 'Instagram single-image publishing requires 1 attached image asset.',
+        };
+      }
+
+      // Mint a short-lived signed HTTPS JPEG URL (Instagram Graph API strictly requires JPEG)
+      const signed = createSignedMediaUrl({
+        assetId: support.primaryImageAsset.id,
+        workspaceId: params.workspaceId,
+        ttlSeconds: 900,
+        asJpeg: true,
+      });
+      if (!signed.ok) {
+        return {
+          kind: 'permanent_failure',
+          errorCode: signed.errorCode,
+          errorMessage: signed.errorMessage,
+        };
+      }
+
+      // Step 1: Create Instagram Media Container
+      const containerForm = new URLSearchParams({
+        image_url: signed.url,
+        caption: fullCommentary,
+        access_token: params.accessToken,
+      });
+      const containerRes = await fetchJsonSafe(
+        httpFetch,
+        `https://graph.facebook.com/v21.0/${encodeURIComponent(params.externalAccountId)}/media`,
+        { method: 'POST', body: containerForm, signal: controller.signal }
+      );
+      const creationId =
+        typeof containerRes.json.id === 'string' ? containerRes.json.id : '';
+      if (!containerRes.ok || !creationId) {
+        return classifyMetaFailure(
+          containerRes.status,
+          containerRes.json.error,
+          'Instagram media container creation failed'
+        );
+      }
+
+      // Step 2: Check Container Processing Status until FINISHED
+      const maxStatusPolls = 10;
+      const pollDelayMs = process.env.NODE_ENV === 'test' ? 10 : 1500;
+      let containerReady = false;
+      let lastContainerStatus = 'IN_PROGRESS';
+
+      for (let attempt = 0; attempt < maxStatusPolls; attempt += 1) {
+        const statusRes = await fetchJsonSafe(
+          httpFetch,
+          `https://graph.facebook.com/v21.0/${encodeURIComponent(
+            creationId
+          )}?fields=status_code,status&access_token=${encodeURIComponent(params.accessToken)}`,
+          { method: 'GET', signal: controller.signal }
+        );
+        if (!statusRes.ok) {
+          return classifyMetaFailure(
+            statusRes.status,
+            statusRes.json.error,
+            'Failed checking Instagram media container status'
+          );
+        }
+
+        const statusCode = String(statusRes.json.status_code || 'FINISHED').toUpperCase();
+        lastContainerStatus = statusCode;
+
+        if (statusCode === 'FINISHED' || statusCode === 'PUBLISHED') {
+          containerReady = true;
+          break;
+        }
+        if (statusCode === 'ERROR' || statusCode === 'EXPIRED') {
+          const detail =
+            typeof statusRes.json.status === 'string' && statusRes.json.status
+              ? statusRes.json.status
+              : `Meta media container returned ${statusCode}. Confirm image is reachable at ${signed.url.split('?')[0]}, under 8MB, and within 4:5 to 1.91:1 aspect ratio.`;
+          return {
+            kind: 'permanent_failure',
+            errorCode: `IG_CONTAINER_${statusCode}`,
+            errorMessage: detail,
+          };
+        }
+
+        if (attempt < maxStatusPolls - 1) {
+          await sleep(pollDelayMs);
+        }
+      }
+
+      if (!containerReady) {
         return {
           kind: 'transient_failure',
-          errorCode: `HTTP_${res.status}`,
-          errorMessage: json.error?.message || 'Meta temporary error',
+          errorCode: 'IG_CONTAINER_NOT_READY',
+          errorMessage: `Instagram media container ${creationId} stayed in "${lastContainerStatus}" after ${maxStatusPolls} checks. Will retry automatically.`,
         };
       }
+
+      // Step 3: Publish the verified container
+      publishAttemptStarted = true;
+      const publishForm = new URLSearchParams({
+        creation_id: creationId,
+        access_token: params.accessToken,
+      });
+      const publishRes = await fetchJsonSafe(
+        httpFetch,
+        `https://graph.facebook.com/v21.0/${encodeURIComponent(
+          params.externalAccountId
+        )}/media_publish`,
+        { method: 'POST', body: publishForm, signal: controller.signal }
+      );
+      const publishedMediaId =
+        typeof publishRes.json.id === 'string' ? publishRes.json.id : '';
+      if (!publishRes.ok || !publishedMediaId) {
+        return classifyMetaFailure(
+          publishRes.status,
+          publishRes.json.error,
+          'Instagram media_publish failed'
+        );
+      }
+
+      // Step 4: Retrieve canonical Instagram permalink
+      let permalink: string | undefined;
+      try {
+        const permalinkRes = await fetchJsonSafe(
+          httpFetch,
+          `https://graph.facebook.com/v21.0/${encodeURIComponent(
+            publishedMediaId
+          )}?fields=id,permalink&access_token=${encodeURIComponent(params.accessToken)}`,
+          { method: 'GET', signal: controller.signal }
+        );
+        if (permalinkRes.ok && typeof permalinkRes.json.permalink === 'string') {
+          permalink = permalinkRes.json.permalink;
+        }
+      } catch {
+        // Non-fatal: post is already confirmed published with publishedMediaId
+      }
+
       return {
-        kind: 'permanent_failure',
-        errorCode: `HTTP_${res.status}`,
-        errorMessage: json.error?.message || 'Meta publish rejected',
+        kind: 'succeeded',
+        externalPostId: publishedMediaId,
+        externalPostUrl: permalink,
       };
     }
 
-    // Instagram & TikTok require publicly reachable media URLs (e.g. S3/R2 signed URL) for container/pull publishing.
     return {
       kind: 'permanent_failure',
-      errorCode: 'MEDIA_URL_REQUIRED',
-      errorMessage: `${params.platformId} live dispatch requires a publicly accessible HTTPS media URL (configure S3/R2 public/signed URLs for container/video pull).`,
+      errorCode: 'UNSUPPORTED_AUTO_PUBLISH_PLATFORM',
+      errorMessage: `${params.platformId} live auto-publishing is not enabled yet. Use Manual Handoff.`,
     };
   } catch (err) {
-    // AbortError or mid-flight socket reset leaves provider state unknown -> NEEDS_RECONCILIATION
     const message = err instanceof Error ? err.message : 'Network error during provider call';
+    if (!publishAttemptStarted) {
+      // Failed before final publish call was sent -> safe transient failure
+      return {
+        kind: 'transient_failure',
+        errorCode: 'NETWORK_ERROR_BEFORE_PUBLISH',
+        errorMessage: `Network error before provider publish call (${message}). Safe to retry.`,
+      };
+    }
+    // AbortError or mid-flight socket reset during publish leaves provider state unknown -> NEEDS_RECONCILIATION
     return {
       kind: 'uncertain_outcome',
       errorCode: 'UNCERTAIN_NETWORK_OUTCOME',
@@ -206,11 +549,12 @@ export async function claimDueJobs(
  * Processes one claimed PublishJob with strict pre-dispatch checks:
  * - Re-reads variant approval + contentVersion right before provider dispatch!
  * - Re-checks account connectionState === CONNECTED && autoPublishEnabled === true!
+ * - Always keeps ChannelVariant.status in sync so a cancelled/blocked job NEVER leaves a post falsely marked Scheduled!
  */
 export async function processClaimedJob(
   db: PrismaClient,
   job: PublishJob,
-  dispatcher: typeof dispatchToLiveProvider = dispatchToLiveProvider
+  dispatcher: (params: ProviderDispatchParams) => Promise<ProviderDispatchOutcome> = dispatchToLiveProvider
 ): Promise<{ finalStatus: string; reason?: string }> {
   const variant = await db.channelVariant.findUnique({
     where: { id: job.variantId },
@@ -242,45 +586,121 @@ export async function processClaimedJob(
       variant.status === 'ARCHIVED'
         ? 'Draft was archived before dispatch.'
         : `Approval revoked or content edited (expected approved v${job.expectedContentVersion}, current v${variant.contentVersion}, approvedVersion=${variant.approvedVersion ?? 'none'}).`;
-    await db.publishJob.update({
-      where: { id: job.id },
-      data: {
-        status: 'CANCELLED',
-        lastErrorCode: variant.status === 'ARCHIVED' ? 'VARIANT_ARCHIVED' : 'APPROVAL_VERSION_MISMATCH',
-        lastErrorMessage: reason,
-        lockedAt: null,
-        lockedBy: null,
-      },
-    });
+    const errCode =
+      variant.status === 'ARCHIVED' ? 'VARIANT_ARCHIVED' : 'APPROVAL_VERSION_MISMATCH';
+    await db.$transaction([
+      db.publishJob.update({
+        where: { id: job.id },
+        data: {
+          status: 'CANCELLED',
+          lastErrorCode: errCode,
+          lastErrorMessage: reason,
+          lockedAt: null,
+          lockedBy: null,
+        },
+      }),
+      ...(variant.status === 'SCHEDULED'
+        ? [
+            db.channelVariant.update({
+              where: { id: variant.id },
+              data: {
+                status: 'DRAFT',
+                lastErrorCode: errCode,
+                lastErrorDetail: reason,
+              },
+            }),
+          ]
+        : []),
+    ]);
     return { finalStatus: 'CANCELLED', reason };
   }
 
   const eligibility = evaluatePublishEligibility(variant.account);
   if (!eligibility.eligibleForAutoPublish || !variant.account.encryptedAccessToken) {
     const reason = !variant.account.encryptedAccessToken
-      ? 'No encrypted OAuth access token stored for this account.'
+      ? 'No encrypted OAuth access token stored for this account. Reconnect the account in Channels.'
       : eligibility.reasons.join(' ');
-    await db.publishJob.update({
-      where: { id: job.id },
-      data: {
-        status: 'CANCELLED',
-        lastErrorCode: 'ACCOUNT_NOT_ELIGIBLE',
-        lastErrorMessage: reason,
-        lockedAt: null,
-        lockedBy: null,
-      },
-    });
+    await db.$transaction([
+      db.publishJob.update({
+        where: { id: job.id },
+        data: {
+          status: 'CANCELLED',
+          lastErrorCode: 'ACCOUNT_NOT_ELIGIBLE',
+          lastErrorMessage: reason,
+          lockedAt: null,
+          lockedBy: null,
+        },
+      }),
+      db.channelVariant.update({
+        where: { id: variant.id },
+        data: {
+          status: 'FAILED',
+          lastAttemptAt: new Date(),
+          lastErrorCode: 'ACCOUNT_NOT_ELIGIBLE',
+          lastErrorDetail: reason,
+        },
+      }),
+    ]);
     return { finalStatus: 'CANCELLED', reason };
   }
 
-  const accessToken = decryptSecret(variant.account.encryptedAccessToken);
+  // Load workspace-scoped attached assets for media-capable providers (Instagram, Facebook)
+  const attachedAssets = variant.assetIds.length
+    ? await db.contentAsset.findMany({
+        where: { workspaceId: variant.workspaceId, id: { in: variant.assetIds } },
+        select: {
+          id: true,
+          mediaType: true,
+          mimeType: true,
+          storageKey: true,
+          fileName: true,
+        },
+      })
+    : [];
+
+  let accessToken: string;
+  try {
+    accessToken = decryptSecret(variant.account.encryptedAccessToken);
+  } catch (err) {
+    const reason =
+      'Failed to decrypt provider OAuth token. Confirm web and worker share the exact same TOKEN_ENCRYPTION_KEY.';
+    await db.$transaction([
+      db.publishJob.update({
+        where: { id: job.id },
+        data: {
+          status: 'FAILED',
+          lastErrorCode: 'TOKEN_DECRYPT_FAILED',
+          lastErrorMessage: reason,
+          lockedAt: null,
+          lockedBy: null,
+        },
+      }),
+      db.channelVariant.update({
+        where: { id: variant.id },
+        data: {
+          status: 'FAILED',
+          lastAttemptAt: new Date(),
+          lastErrorCode: 'TOKEN_DECRYPT_FAILED',
+          lastErrorDetail: reason,
+        },
+      }),
+    ]);
+    return {
+      finalStatus: 'FAILED',
+      reason: err instanceof Error ? err.message : reason,
+    };
+  }
+
   const outcome = await dispatcher({
+    workspaceId: variant.workspaceId,
     platformId: variant.platformId,
+    formatId: variant.formatId,
     externalAccountId: variant.account.externalAccountId,
     accessToken,
     caption: variant.caption,
     hashtags: variant.hashtags,
     targetUrl: variant.targetUrl,
+    attachedAssets,
   });
 
   if (outcome.kind === 'succeeded') {
@@ -334,6 +754,7 @@ export async function processClaimedJob(
         data: {
           status: 'FAILED',
           lastAttemptAt: new Date(),
+          attemptCount: { increment: 1 },
           lastErrorCode: outcome.errorCode,
           lastErrorDetail: outcome.errorMessage,
         },
@@ -345,17 +766,29 @@ export async function processClaimedJob(
   if (outcome.kind === 'transient_failure' && job.attempts < job.maxAttempts) {
     const backoffSeconds = Math.min(3600, Math.pow(2, job.attempts) * 30);
     const nextAttemptAt = new Date(Date.now() + backoffSeconds * 1000);
-    await db.publishJob.update({
-      where: { id: job.id },
-      data: {
-        status: 'RETRY_SCHEDULED',
-        nextAttemptAt,
-        lastErrorCode: outcome.errorCode,
-        lastErrorMessage: `${outcome.errorMessage} (retry ${job.attempts}/${job.maxAttempts} at ${nextAttemptAt.toISOString()})`,
-        lockedAt: null,
-        lockedBy: null,
-      },
-    });
+    const retryMsg = `${outcome.errorMessage} (retry ${job.attempts}/${job.maxAttempts} at ${nextAttemptAt.toISOString()})`;
+    await db.$transaction([
+      db.publishJob.update({
+        where: { id: job.id },
+        data: {
+          status: 'RETRY_SCHEDULED',
+          nextAttemptAt,
+          lastErrorCode: outcome.errorCode,
+          lastErrorMessage: retryMsg,
+          lockedAt: null,
+          lockedBy: null,
+        },
+      }),
+      db.channelVariant.update({
+        where: { id: variant.id },
+        data: {
+          lastAttemptAt: new Date(),
+          attemptCount: { increment: 1 },
+          lastErrorCode: outcome.errorCode,
+          lastErrorDetail: retryMsg,
+        },
+      }),
+    ]);
     return { finalStatus: 'RETRY_SCHEDULED', reason: outcome.errorMessage };
   }
 
@@ -376,6 +809,7 @@ export async function processClaimedJob(
       data: {
         status: 'FAILED',
         lastAttemptAt: new Date(),
+        attemptCount: { increment: 1 },
         lastErrorCode: outcome.errorCode,
         lastErrorDetail: outcome.errorMessage,
       },
@@ -387,7 +821,7 @@ export async function processClaimedJob(
 export async function runSinglePollCycle(
   db: PrismaClient = prisma,
   workerId: string = WORKER_ID,
-  dispatcher: typeof dispatchToLiveProvider = dispatchToLiveProvider
+  dispatcher: (params: ProviderDispatchParams) => Promise<ProviderDispatchOutcome> = dispatchToLiveProvider
 ) {
   const pollTime = new Date();
   lastPollAt = pollTime;
@@ -401,6 +835,7 @@ export async function runSinglePollCycle(
         variantId: job.variantId,
         platformId: job.platformId,
         finalStatus: result.finalStatus,
+        reason: result.reason,
       });
     }
     lastSuccessAt = new Date();
@@ -450,6 +885,34 @@ export async function runSinglePollCycle(
     }
     throw err;
   }
+}
+
+/**
+ * Starts the durable PostgreSQL polling loop inside the web service when Coolify
+ * deploys Rupa as a single Dockerfile container (ENABLE_EMBEDDED_WORKER=true).
+ * Uses the exact same FOR UPDATE SKIP LOCKED locking as the standalone worker container.
+ */
+export function startEmbeddedWorkerLoop(db: PrismaClient, workerIdSuffix = 'embedded') {
+  const embeddedId = `rupa-worker-${workerIdSuffix}-${os.hostname()}-${process.pid}`;
+  let stopped = false;
+
+  log('info', 'Starting embedded durable publishing worker loop', {
+    workerId: embeddedId,
+    pollIntervalMs: POLL_INTERVAL_MS,
+    concurrency: WORKER_CONCURRENCY,
+  });
+
+  runSinglePollCycle(db, embeddedId).catch(() => {});
+  const timer = setInterval(() => {
+    if (!stopped) {
+      runSinglePollCycle(db, embeddedId).catch(() => {});
+    }
+  }, POLL_INTERVAL_MS);
+
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
 }
 
 const isDirectRun =

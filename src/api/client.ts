@@ -219,9 +219,27 @@ export interface ApiVariant {
   idempotencyKey: string;
   externalPostId: string | null;
   externalPostUrl: string | null;
+  lastAttemptAt?: string | null;
+  lastErrorCode?: string | null;
+  lastErrorDetail?: string | null;
   manualReminderAt: string | null;
   manualNote: string | null;
   liveManualUrl: string | null;
+  queueHealth?: {
+    hasActiveJob: boolean;
+    activeJobId: string | null;
+    activeJobStatus: string | null;
+    latestJobStatus: string | null;
+    latestJobErrorCode: string | null;
+    latestJobErrorMessage: string | null;
+    isOrphanedScheduled: boolean;
+    isOverdue: boolean;
+    workerHealthy: boolean;
+    autoPublishSupported: boolean;
+    autoPublishUnsupportedCode: string | null;
+    autoPublishUnsupportedReason: string | null;
+    actionableIssue: string | null;
+  };
   metrics: Array<{
     id: string;
     reach: number;
@@ -286,6 +304,14 @@ export interface WorkspaceSnapshot {
     lastError: string | null;
     jobsProcessed: number;
   }>;
+  workerStatus?: {
+    healthy: boolean;
+    status: string;
+    workerId: string | null;
+    lastPollAt: string | null;
+    lastError: string | null;
+    jobsProcessed: number;
+  };
   reportingStatus: {
     mode: string;
     liveMetricsSyncedCount: number;

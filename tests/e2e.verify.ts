@@ -1611,6 +1611,315 @@ async function main() {
       '2027-04 2/day=60 & 3/day=90 verified, Week 1 (14/14) produced while Week 2 stayed pending, zero swipe/carousel copy on single-image invites, human copy & original photo+logo preserved, WS2 cross-asset=403 & zero fact leakage, Calendar slot deduplicated & dry-run published'
     );
 
+    // T10: Auto-Publish Fix E2E — Real Instagram Single-Image Meta Flow (Signed PNG->JPEG, Container -> Status Poll -> Media Publish -> Permalink),
+    // Real Facebook Photo Flow, Unsupported Format Rejection Before SCHEDULED, Schedule Sync & Orphan/Failure Visibility
+    const sharpModule = (await import('sharp')).default;
+    const { setWorkerFetchForTests, dispatchToLiveProvider } = await import('../worker/index.js');
+    const prevAppUrl = process.env.APP_URL;
+    process.env.APP_URL = baseUrl;
+
+    try {
+      // Create a genuine valid 64x64 PNG image (just like a Canva or Graphics Studio PNG flyer)
+      const realPngBuffer = await sharpModule({
+        create: { width: 64, height: 64, channels: 4, background: { r: 238, g: 66, b: 22, alpha: 1 } },
+      })
+        .png()
+        .toBuffer();
+
+      const igFlyerFd = new FormData();
+      igFlyerFd.append('file', new Blob([realPngBuffer], { type: 'image/png' }), 'ce-telford-invite.png');
+      igFlyerFd.append('title', 'CE Telford Sunday Invitation Flyer');
+      const igFlyerUp = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/assets`, undefined, {
+        formData: igFlyerFd,
+      });
+      assert.equal(igFlyerUp.status, 201);
+      const igFlyerId = igFlyerUp.json.asset.id;
+
+      // Second image for testing unsupported multi-image Instagram auto-publish rejection
+      const igFlyer2Fd = new FormData();
+      igFlyer2Fd.append('file', new Blob([realPngBuffer], { type: 'image/png' }), 'ce-telford-slide-2.png');
+      igFlyer2Fd.append('title', 'CE Telford Slide 2');
+      const igFlyer2Up = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/assets`, undefined, {
+        formData: igFlyer2Fd,
+      });
+      assert.equal(igFlyer2Up.status, 201);
+      const igFlyer2Id = igFlyer2Up.json.asset.id;
+
+      // Create a test-only Connected Instagram Professional account (NEVER live account)
+      const lwIgConnectedTest = await prisma.connectedAccount.create({
+        data: {
+          workspaceId: lwWs.id,
+          platformId: 'INSTAGRAM',
+          displayName: 'CE Telford Instagram (Test)',
+          handle: '@cetelford.test',
+          accountType: 'Instagram Professional',
+          connected: true,
+          verifiedLiveApi: true,
+          connectionState: 'CONNECTED',
+          publishingMode: 'AUTO_PUBLISH',
+          externalAccountId: '17841400000999999',
+          autoPublishEnabled: true,
+          isTestAccount: true,
+          grantedScopes: ['instagram_basic', 'pages_show_list', 'instagram_content_publish'],
+          encryptedAccessToken: encryptSecret('test-ig-graph-token-only'),
+          tokenExpiresAt: new Date(Date.now() + 86400 * 1000),
+        },
+      });
+
+      // 10A. Multi-image Instagram carousel MUST be rejected at /queue BEFORE ever becoming SCHEDULED
+      const igMultiCamp = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/campaigns`, {
+        title: 'CE Telford Multi-Slide Carousel Test',
+        coreIdea: 'Testing unsupported multi-image auto-publish guard.',
+        variants: [
+          {
+            accountId: lwIgConnectedTest.id,
+            platformId: 'INSTAGRAM',
+            formatId: 'ig_carousel',
+            headline: 'Multi-Slide Test',
+            caption: 'Two slides attached for carousel guard test.',
+            hashtags: ['#LoveWorldTelford'],
+            assetIds: [igFlyerId, igFlyer2Id],
+            scheduledFor: new Date(Date.now() - 30_000).toISOString(),
+            submitForApproval: true,
+          },
+        ],
+      });
+      assert.equal(igMultiCamp.status, 201);
+      const igMultiVarId = igMultiCamp.json.variants[0].id;
+      await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/variants/${igMultiVarId}/approve`);
+      const igMultiQueue = await reqJson(
+        baseUrl,
+        adminJar,
+        'POST',
+        `/api/workspaces/${lwWs.id}/variants/${igMultiVarId}/queue`
+      );
+      assert.equal(igMultiQueue.status, 409);
+      assert.equal(igMultiQueue.json.code, 'UNSUPPORTED_AUTO_PUBLISH_FORMAT');
+      const igMultiRow = await prisma.channelVariant.findUnique({ where: { id: igMultiVarId } });
+      assert.notEqual(igMultiRow?.status, 'SCHEDULED', 'Unsupported format must never be marked SCHEDULED');
+
+      // 10B. Single-Image Instagram Invitation + Facebook Photo Post queued & dispatched through REAL dispatchToLiveProvider!
+      const autoCamp = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/campaigns`, {
+        title: 'CE Telford Auto-Publish Verification',
+        coreIdea: 'Join us this Sunday at 10:00 AM for CE Telford Worship Service.',
+        variants: [
+          {
+            accountId: lwIgConnectedTest.id,
+            platformId: 'INSTAGRAM',
+            formatId: 'ig_carousel',
+            headline: 'CE Telford Sunday Invitation',
+            caption: 'Join us this Sunday at 10:00 AM at CE Telford for worship and the Word.',
+            hashtags: ['#LoveWorldTelford', '#SundayService'],
+            assetIds: [igFlyerId],
+            scheduledFor: new Date(Date.now() + 3600_000).toISOString(),
+            submitForApproval: true,
+          },
+          {
+            accountId: lwFbTestAcc.id,
+            platformId: 'FACEBOOK',
+            formatId: 'fb_page_update',
+            headline: 'CE Telford Facebook Photo Invitation',
+            caption: 'Join us this Sunday at 10:00 AM at CE Telford!',
+            hashtags: ['#LoveWorldTelford'],
+            assetIds: [igFlyerId],
+            scheduledFor: new Date(Date.now() - 30_000).toISOString(),
+            submitForApproval: true,
+          },
+        ],
+      });
+      assert.equal(autoCamp.status, 201);
+      const [igSingleVar, fbPhotoVar] = autoCamp.json.variants;
+
+      await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/variants/${igSingleVar.id}/approve`);
+      await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/variants/${fbPhotoVar.id}/approve`);
+
+      const igQueueRes = await reqJson(
+        baseUrl,
+        adminJar,
+        'POST',
+        `/api/workspaces/${lwWs.id}/variants/${igSingleVar.id}/queue`
+      );
+      assert.equal(igQueueRes.status, 201);
+
+      // Reschedule ONLY scheduledFor on the SCHEDULED Instagram post -> must sync PublishJob.nextAttemptAt!
+      const dueTimeIso = new Date(Date.now() - 30_000).toISOString();
+      const igResched = await reqJson(
+        baseUrl,
+        adminJar,
+        'PATCH',
+        `/api/workspaces/${lwWs.id}/variants/${igSingleVar.id}`,
+        { scheduledFor: dueTimeIso }
+      );
+      assert.equal(igResched.status, 200);
+      assert.equal(igResched.json.variant.status, 'SCHEDULED');
+      const syncedJob = await prisma.publishJob.findFirst({ where: { variantId: igSingleVar.id } });
+      assert.equal(syncedJob?.scheduledFor.toISOString(), dueTimeIso);
+      assert.equal(syncedJob?.nextAttemptAt.toISOString(), dueTimeIso);
+
+      const fbQueueRes = await reqJson(
+        baseUrl,
+        adminJar,
+        'POST',
+        `/api/workspaces/${lwWs.id}/variants/${fbPhotoVar.id}/queue`
+      );
+      assert.equal(fbQueueRes.status, 201);
+
+      // Snapshot before worker pickup must show active jobs & NOT orphaned
+      const snapBeforeDispatch = await reqJson(baseUrl, adminJar, 'GET', `/api/workspaces/${lwWs.id}/snapshot`);
+      const snapIgBefore = snapBeforeDispatch.json.variants.find((v: any) => v.id === igSingleVar.id);
+      assert.equal(snapIgBefore.queueHealth.hasActiveJob, true);
+      assert.equal(snapIgBefore.queueHealth.isOrphanedScheduled, false);
+
+      // Intercept ONLY Meta Graph API calls while genuinely fetching the signed media URL from our live Express server!
+      const metaTrace: string[] = [];
+      let igStatusPollCount = 0;
+      let signedJpegBytesVerified = false;
+      let fbPhotoSignedVerified = false;
+
+      setWorkerFetchForTests(async (input, init) => {
+        const u = String(input);
+        const bodyText = init?.body ? init.body.toString() : '';
+        const params = new URLSearchParams(bodyText);
+
+        // Instagram Step 1: Create Container
+        if (u.includes('/17841400000999999/media') && !u.includes('media_publish')) {
+          metaTrace.push('IG_CREATE_CONTAINER');
+          const imageUrl = params.get('image_url') || '';
+          assert.ok(imageUrl.startsWith(`${baseUrl}/api/media/signed/${igFlyerId}`), `Unexpected image_url: ${imageUrl}`);
+          assert.ok(imageUrl.includes('fmt=jpeg'), 'Instagram signed media URL must request JPEG format');
+
+          // Simulate Meta's crawler downloading the signed URL WITHOUT any cookies!
+          const mediaRes = await fetch(imageUrl);
+          assert.equal(mediaRes.status, 200);
+          assert.equal(mediaRes.headers.get('content-type'), 'image/jpeg');
+          assert.equal(mediaRes.headers.get('cross-origin-resource-policy'), 'cross-origin');
+          const jpegBuf = Buffer.from(await mediaRes.arrayBuffer());
+          assert.equal(jpegBuf[0], 0xff, 'Transcoded image must start with JPEG SOI marker 0xFF');
+          assert.equal(jpegBuf[1], 0xd8, 'Transcoded image must start with JPEG SOI marker 0xD8');
+          signedJpegBytesVerified = true;
+
+          // Verify tampered signature is strictly rejected with 403
+          const badRes = await fetch(`${imageUrl}tampered`);
+          assert.equal(badRes.status, 403);
+
+          return mockJson({ id: 'ig_container_9001' });
+        }
+
+        // Instagram Step 2: Check Container Status (IN_PROGRESS -> FINISHED)
+        if (u.includes('/ig_container_9001?fields=status_code')) {
+          igStatusPollCount += 1;
+          metaTrace.push(`IG_STATUS_POLL_${igStatusPollCount}`);
+          return mockJson({ status_code: igStatusPollCount === 1 ? 'IN_PROGRESS' : 'FINISHED' });
+        }
+
+        // Instagram Step 3: Publish Container
+        if (u.includes('/17841400000999999/media_publish')) {
+          metaTrace.push('IG_MEDIA_PUBLISH');
+          assert.equal(params.get('creation_id'), 'ig_container_9001');
+          return mockJson({ id: 'ig_media_777001' });
+        }
+
+        // Instagram Step 4: Permalink Lookup
+        if (u.includes('/ig_media_777001?fields=id,permalink')) {
+          metaTrace.push('IG_PERMALINK');
+          return mockJson({
+            id: 'ig_media_777001',
+            permalink: 'https://www.instagram.com/p/C_telford_test_777/',
+          });
+        }
+
+        // Facebook Photo Publish
+        if (u.includes('/fb_test_loveworld_telford/photos')) {
+          metaTrace.push('FB_PHOTOS_PUBLISH');
+          const photoUrl = params.get('url') || '';
+          assert.ok(photoUrl.startsWith(`${baseUrl}/api/media/signed/${igFlyerId}`));
+          const dl = await fetch(photoUrl);
+          assert.equal(dl.status, 200);
+          fbPhotoSignedVerified = true;
+          return mockJson({ id: 'fb_photo_101', post_id: 'fb_test_loveworld_telford_99002' });
+        }
+
+        if (u.includes('/fb_test_loveworld_telford_99002?fields=permalink_url')) {
+          metaTrace.push('FB_PERMALINK');
+          return mockJson({
+            permalink_url: 'https://www.facebook.com/loveworldtelford.test/posts/99002',
+          });
+        }
+
+        throw new Error(`Unexpected worker fetch URL: ${u}`);
+      });
+
+      // Run REAL worker poll cycle with REAL dispatchToLiveProvider (no stubbed dispatcher!)
+      const pollResult = await runSinglePollCycle(prisma, 'test-worker-meta-real', dispatchToLiveProvider);
+      assert.equal(pollResult.claimedCount, 2);
+      assert.equal(signedJpegBytesVerified, true);
+      assert.equal(fbPhotoSignedVerified, true);
+      assert.deepEqual(
+        metaTrace.filter((s) => s.startsWith('IG_')),
+        ['IG_CREATE_CONTAINER', 'IG_STATUS_POLL_1', 'IG_STATUS_POLL_2', 'IG_MEDIA_PUBLISH', 'IG_PERMALINK']
+      );
+      assert.deepEqual(
+        metaTrace.filter((s) => s.startsWith('FB_')),
+        ['FB_PHOTOS_PUBLISH', 'FB_PERMALINK']
+      );
+
+      const igPublished = await prisma.channelVariant.findUnique({ where: { id: igSingleVar.id } });
+      assert.equal(igPublished?.status, 'PUBLISHED_AUTO');
+      assert.ok(igPublished?.publishedAt);
+      assert.equal(igPublished?.externalPostId, 'ig_media_777001');
+      assert.equal(igPublished?.externalPostUrl, 'https://www.instagram.com/p/C_telford_test_777/');
+
+      const fbPublished = await prisma.channelVariant.findUnique({ where: { id: fbPhotoVar.id } });
+      assert.equal(fbPublished?.status, 'PUBLISHED_AUTO');
+      assert.ok(fbPublished?.publishedAt);
+      assert.equal(fbPublished?.externalPostId, 'fb_test_loveworld_telford_99002');
+      assert.equal(fbPublished?.externalPostUrl, 'https://www.facebook.com/loveworldtelford.test/posts/99002');
+
+      // 10C. Account disabled after scheduling -> worker cancels job AND transitions variant to FAILED (NEVER stranded as SCHEDULED!)
+      const igDisabledCamp = await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/campaigns`, {
+        title: 'CE Telford Account Disabled Failure Sync Test',
+        coreIdea: 'Ensure cancelled job transitions variant to FAILED with actionable detail.',
+        variants: [
+          {
+            accountId: lwIgConnectedTest.id,
+            platformId: 'INSTAGRAM',
+            formatId: 'ig_carousel',
+            headline: 'Disabled Account Check',
+            caption: 'Should become FAILED when autoPublishEnabled is disabled before pickup.',
+            hashtags: ['#LoveWorldTelford'],
+            assetIds: [igFlyerId],
+            scheduledFor: new Date(Date.now() - 30_000).toISOString(),
+            submitForApproval: true,
+          },
+        ],
+      });
+      const igDisVarId = igDisabledCamp.json.variants[0].id;
+      await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/variants/${igDisVarId}/approve`);
+      await reqJson(baseUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/variants/${igDisVarId}/queue`);
+
+      // Disable autoPublishEnabled on the account before worker runs
+      await prisma.connectedAccount.update({
+        where: { id: lwIgConnectedTest.id },
+        data: { autoPublishEnabled: false },
+      });
+      await runSinglePollCycle(prisma, 'test-worker-meta-real', dispatchToLiveProvider);
+
+      const snapAfterFail = await reqJson(baseUrl, adminJar, 'GET', `/api/workspaces/${lwWs.id}/snapshot`);
+      const failedVar = snapAfterFail.json.variants.find((v: any) => v.id === igDisVarId);
+      assert.equal(failedVar.status, 'FAILED');
+      assert.equal(failedVar.lastErrorCode, 'ACCOUNT_NOT_ELIGIBLE');
+      assert.ok(failedVar.queueHealth.actionableIssue.includes('Auto-publishing is disabled'));
+
+      pass(
+        'Auto-Publish E2E (IG Single-Image Signed PNG->JPEG + Container->Status->Publish->Permalink, FB Photo Flow & No Orphaned Scheduled)',
+        'PNG transcoded to real JPEG (0xFF 0xD8, CORP cross-origin, tampered sig=403), IG container IN_PROGRESS->FINISHED->media_publish->permalink saved, FB /photos+permalink saved, multi-image IG blocked at /queue (409), disabled account synced variant to FAILED (never stuck Scheduled)'
+      );
+    } finally {
+      setWorkerFetchForTests(null);
+      if (prevAppUrl === undefined) delete process.env.APP_URL;
+      else process.env.APP_URL = prevAppUrl;
+    }
+
     console.log('\nALL E2E PRODUCTION VERIFICATION CHECKS PASSED:', results.length);
   } finally {
     if (server) {

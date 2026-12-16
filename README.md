@@ -46,10 +46,14 @@ Run from the `web` container (or Coolify pre-deployment command):
 npx prisma migrate deploy
 ```
 
-### 3. Verify Health & Readiness Endpoints
-- Web/API liveness (JSON): `GET /healthz` → `200 {"status":"ok","service":"rupa-web-api"}`
-- Web/API + DB + Worker readiness (JSON): `GET /api/readyz` → `200 {"status":"ready","database":"connected",...}`
-- Worker polling health (JSON, internal port `8090`): `GET http://worker:8090/healthz`
+### 3. Verify Health, Worker & Auto-Publish Readiness
+- Web/API liveness (JSON): `GET /healthz` → `200 {"status":"ok","service":"rupa-web-api",...}`
+- Web/API + DB + Worker readiness (JSON): `GET /api/readyz` → confirm `"database":"connected"` **and** `"worker":{"healthy":true,...}`
+- Worker polling health (JSON, internal port `8090`, Compose mode): `GET http://worker:8090/healthz`
+- **Important for Instagram & Facebook image Auto-Publish**:
+  - `APP_URL` MUST be set to your public HTTPS origin (e.g. `https://rupa.encif.com`) on **both** `web` and `worker` so Rupa can mint short-lived HMAC-signed HTTPS media URLs (`/api/media/signed/:assetId`) that Meta Graph API fetches (PNG/WebP uploads are converted to baseline sRGB JPEG on the fly for Instagram).
+  - `web` and `worker` MUST share the same `DATABASE_URL`, `TOKEN_ENCRYPTION_KEY`, and `UPLOAD_DIR` volume (`/var/lib/rupa/uploads`).
+  - In `docker-compose.yml`, `web` runs with `ENABLE_EMBEDDED_WORKER=false` and the dedicated `worker` service processes due jobs. In a single-container `Dockerfile` deployment, `ENABLE_EMBEDDED_WORKER=true` runs the same `FOR UPDATE SKIP LOCKED` worker loop inside `web`.
 
 ### 4. Rollback Procedure
 If a deployment must be rolled back:

@@ -71,7 +71,19 @@ function defaultFixForFlag(flag: ApiVariant['productionFlags'][number]): {
   }
 }
 
-function getWrittenStatusLabel(status: string): string {
+function getWrittenStatusLabel(status: string, queueHealth?: ApiVariant['queueHealth']): string {
+  if (status === 'SCHEDULED' && queueHealth?.isOrphanedScheduled) {
+    return 'Blocked · No Active Job';
+  }
+  if (status === 'SCHEDULED' && queueHealth?.isOverdue && !queueHealth.workerHealthy) {
+    return 'Overdue · Worker Offline';
+  }
+  if (status === 'SCHEDULED' && queueHealth?.activeJobStatus === 'RETRY_SCHEDULED') {
+    return 'Retrying Auto-Publish';
+  }
+  if (queueHealth?.latestJobStatus === 'NEEDS_RECONCILIATION' && status === 'FAILED') {
+    return 'Needs Reconciliation';
+  }
   switch (status) {
     case 'SCHEDULED':
       return 'Scheduled';
@@ -205,8 +217,9 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
   onRefreshSnapshot,
   onNotify,
 }) => {
-  const { workspace, accounts, assets, campaigns, variants, publishJobs, permissions } = snapshot;
+  const { workspace, accounts, assets, campaigns, variants, publishJobs, permissions, workerStatus } = snapshot;
   const tz = workspace.timezone || 'Europe/London';
+  const workerHealthy = workerStatus ? workerStatus.healthy : snapshot.workerHeartbeats.length > 0;
 
   const canManageDrafts = Boolean(permissions.capabilities['content:manage_drafts']);
   const canFinalApprove = Boolean(permissions.capabilities['content:final_approve']);
@@ -548,20 +561,27 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
     const camp = campaigns.find((c) => c.id === v.campaignId);
     const effectiveIso = getEffectiveCalendarIso(v);
     const timeLabel = formatTimeInTz(effectiveIso, tz);
-    const writtenStatus = getWrittenStatusLabel(v.status);
+    const writtenStatus = getWrittenStatusLabel(v.status, v.queueHealth);
     const published = isPublishedStatus(v.status);
+    const hasQueueWarning = Boolean(
+      v.queueHealth?.isOrphanedScheduled ||
+        (v.queueHealth?.isOverdue && !v.queueHealth.workerHealthy) ||
+        v.queueHealth?.activeJobStatus === 'RETRY_SCHEDULED'
+    );
 
     const statusTint =
       v.status === 'NEEDS_PRODUCTION'
         ? 'border-[#EE4216]/55 bg-[#EE4216]/12'
         : published
         ? 'border-[#4ADE80]/40 bg-[#4ADE80]/10'
+        : v.status === 'FAILED'
+        ? 'border-rose-500/45 bg-rose-500/12'
+        : hasQueueWarning
+        ? 'border-amber-500/55 bg-amber-500/12'
         : v.status === 'SCHEDULED'
         ? 'border-sky-500/40 bg-sky-500/10'
         : v.status === 'MANUAL_HANDOFF_READY'
         ? 'border-amber-500/40 bg-amber-500/10'
-        : v.status === 'FAILED'
-        ? 'border-rose-500/45 bg-rose-500/12'
         : 'border-[#2B2B38] bg-[#181820]';
 
     return (
@@ -586,14 +606,16 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
             className={`font-extrabold shrink-0 ${
               published
                 ? 'text-[#4ADE80]'
+                : v.status === 'FAILED'
+                ? 'text-rose-300'
+                : hasQueueWarning
+                ? 'text-amber-300'
                 : v.status === 'SCHEDULED'
                 ? 'text-sky-300'
                 : v.status === 'MANUAL_HANDOFF_READY'
                 ? 'text-amber-300'
                 : v.status === 'NEEDS_PRODUCTION'
                 ? 'text-[#FF8968]'
-                : v.status === 'FAILED'
-                ? 'text-rose-300'
                 : 'text-zinc-400'
             }`}
           >
@@ -735,6 +757,61 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
                 </div>
               )}
 
+              {/* Publishing Outcome, Actionable Failure, Blocked Job or Unsupported Format Notice */}
+              {!published &&
+                !isArchived &&
+                (v.queueHealth?.actionableIssue ||
+                  v.lastErrorDetail ||
+                  (isCurrentApproved &&
+                    acc?.eligibility.eligibleForAutoPublish &&
+                    v.queueHealth &&
+                    !v.queueHealth.autoPublishSupported)) && (
+                  <div
+                    className={`mt-2 rounded-2xl border p-3.5 space-y-1.5 ${
+                      v.status === 'FAILED' || v.queueHealth?.latestJobStatus === 'NEEDS_RECONCILIATION'
+                        ? 'bg-rose-500/10 border-rose-500/40'
+                        : 'bg-amber-500/10 border-amber-500/40'
+                    }`}
+                  >
+                    <div
+                      className={`flex items-center gap-2 text-xs font-extrabold ${
+                        v.status === 'FAILED' || v.queueHealth?.latestJobStatus === 'NEEDS_RECONCILIATION'
+                          ? 'text-rose-300'
+                          : 'text-amber-300'
+                      }`}
+                    >
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span>
+                        {v.queueHealth?.latestJobStatus === 'NEEDS_RECONCILIATION'
+                          ? 'Uncertain Provider Outcome — Verify Before Retrying'
+                          : v.status === 'FAILED'
+                          ? `Auto-Publish Failed${
+                              v.queueHealth?.latestJobErrorCode || v.lastErrorCode
+                                ? ` (${v.queueHealth?.latestJobErrorCode || v.lastErrorCode})`
+                                : ''
+                            }`
+                          : v.queueHealth?.isOrphanedScheduled
+                          ? 'Blocked — Marked Scheduled Without an Active Publishing Job'
+                          : v.queueHealth?.isOverdue && !v.queueHealth.workerHealthy
+                          ? 'Overdue — Publishing Worker Is Offline'
+                          : v.queueHealth?.activeJobStatus === 'RETRY_SCHEDULED'
+                          ? 'Temporary Provider Error — Automatic Retry Scheduled'
+                          : 'Auto-Publish Format Blocked — Use Manual Handoff'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-zinc-200">
+                      {v.queueHealth?.actionableIssue ||
+                        v.lastErrorDetail ||
+                        v.queueHealth?.autoPublishUnsupportedReason}
+                    </p>
+                    {v.lastAttemptAt && (
+                      <p className="text-[11px] text-zinc-400">
+                        Last attempt: {formatDateTimeInTz(v.lastAttemptAt, tz)}
+                      </p>
+                    )}
+                  </div>
+                )}
+
               {liveUrl && (
                 <a
                   href={liveUrl}
@@ -783,15 +860,29 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
               isCurrentApproved &&
               !isArchived &&
               acc?.eligibility.eligibleForAutoPublish &&
-              v.status !== 'PUBLISHED_AUTO' && (
+              v.status !== 'PUBLISHED_AUTO' &&
+              v.queueHealth?.latestJobStatus !== 'NEEDS_RECONCILIATION' && (
                 <button
                   type="button"
-                  disabled={busyActionId === v.id}
+                  disabled={
+                    busyActionId === v.id ||
+                    Boolean(v.queueHealth && !v.queueHealth.autoPublishSupported)
+                  }
+                  title={
+                    v.queueHealth && !v.queueHealth.autoPublishSupported
+                      ? v.queueHealth.autoPublishUnsupportedReason || 'Format not supported for auto-publish'
+                      : undefined
+                  }
                   onClick={() => handleQueueJob(v.id)}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#EE4216] hover:bg-[#FF5226] text-white text-xs font-extrabold"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#EE4216] hover:bg-[#FF5226] disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-extrabold"
                 >
-                  <Play className="w-3.5 h-3.5" /> Schedule Auto-Publish →{' '}
-                  {acc?.displayName || adapter.name}
+                  <Play className="w-3.5 h-3.5" />{' '}
+                  {v.status === 'FAILED' || v.queueHealth?.isOrphanedScheduled
+                    ? 'Retry Auto-Publish'
+                    : v.status === 'SCHEDULED' && v.queueHealth?.hasActiveJob
+                    ? 'Queued for Auto-Publish'
+                    : 'Schedule Auto-Publish'}{' '}
+                  → {acc?.displayName || adapter.name}
                 </button>
               )}
 
@@ -878,6 +969,26 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
 
   return (
     <div className="space-y-5">
+      {/* Live Publishing Worker Health Banner */}
+      {!workerHealthy && (
+        <div className="rounded-[20px] bg-rose-500/12 border border-rose-500/40 px-5 py-3.5 flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-rose-300 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <p className="text-xs font-extrabold text-rose-200">
+                Background Publishing Worker Offline ({workerStatus?.status || 'no_heartbeat_recorded'})
+              </p>
+              <p className="text-xs text-zinc-200">
+                Scheduled Auto-Publish jobs will remain queued and will not be sent to Instagram, Facebook, or LinkedIn until the Rupa worker is running against this PostgreSQL database. Check <code className="font-mono text-rose-200">/api/readyz</code> and Coolify service logs.
+              </p>
+            </div>
+          </div>
+          <span className="px-2.5 py-1 rounded-full bg-rose-500/20 border border-rose-500/40 text-[10px] font-extrabold uppercase text-rose-200">
+            Worker Down
+          </span>
+        </div>
+      )}
+
       {/* Calendar Header, View Switcher, Date Nav & Filters */}
       <div className="rounded-[22px] bg-[#111115] border border-[#22222B] p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">

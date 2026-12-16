@@ -22,6 +22,9 @@ RUN apk add --no-cache openssl wget
 ENV NODE_ENV=production
 ENV PORT=8080
 ENV UPLOAD_DIR=/var/lib/rupa/uploads
+# Ensures single-container Coolify Dockerfile deployments still process durable PublishJobs.
+# docker-compose.yml overrides this to false on `web` because the dedicated `worker` service runs.
+ENV ENABLE_EMBEDDED_WORKER=true
 
 COPY package.json package-lock.json* ./
 COPY prisma ./prisma

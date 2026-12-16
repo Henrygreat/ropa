@@ -273,6 +273,17 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
   const [reminderNoteDraft, setReminderNoteDraft] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!selectedVariantId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !editingVariant && !handoffVariant) {
+        setSelectedVariantId(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedVariantId, editingVariant, handoffVariant]);
+
   // Comment / Request Changes state
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
@@ -652,7 +663,116 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
     );
   };
 
-  const renderVariantFullCard = (v: ApiVariant) => {
+  const renderVariantActions = (v: ApiVariant, layout: 'card' | 'dialogFooter') => {
+    const acc = accounts.find((a) => a.id === v.accountId);
+    const adapter = adapterRegistry.get(v.platformId.toLowerCase() as PlatformId);
+    const isCurrentApproved = v.encifApproved && v.approvedVersion === v.contentVersion;
+    const published = isPublishedStatus(v.status);
+    const isArchived = v.status === 'ARCHIVED';
+    const unresolvedFlags = (v.productionFlags || []).filter((f) => !f.resolved);
+    const blockers = unresolvedFlags.filter((f) => f.severity === 'blocker');
+
+    const btnBase =
+      layout === 'dialogFooter'
+        ? 'inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 sm:py-2 rounded-xl text-xs whitespace-normal text-center leading-snug max-w-full w-full sm:w-auto'
+        : 'inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs whitespace-normal text-center leading-snug max-w-full w-full sm:w-auto';
+
+    return (
+      <div
+        className={
+          layout === 'dialogFooter'
+            ? 'flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-end gap-2 w-full'
+            : 'flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 pt-3 border-t border-[#1E1E27]'
+        }
+      >
+        {canManageDrafts && !published && !isArchived && (
+          <button
+            type="button"
+            onClick={() =>
+              openEditDraft(
+                v,
+                blockers.length > 0 ? defaultFixForFlag(blockers[0]).fixTarget : 'caption'
+              )
+            }
+            className={`${btnBase} bg-[#1A1A22] hover:bg-[#252532] border border-[#2D2D3B] font-bold text-zinc-200`}
+          >
+            <Edit3 className="w-3.5 h-3.5 shrink-0" />
+            <span>Edit Draft</span>
+          </button>
+        )}
+
+        {canFinalApprove && !isCurrentApproved && !isArchived && blockers.length === 0 && (
+          <button
+            type="button"
+            disabled={busyActionId === v.id}
+            onClick={() => handleApprove(v.id)}
+            className={`${btnBase} bg-[#4ADE80]/15 hover:bg-[#4ADE80]/25 border border-[#4ADE80]/40 text-[#4ADE80] font-bold`}
+          >
+            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+            <span className="break-words">Approve for {acc?.displayName || adapter.name}</span>
+          </button>
+        )}
+
+        {canPublish &&
+          isCurrentApproved &&
+          !isArchived &&
+          acc?.eligibility.eligibleForAutoPublish &&
+          v.status !== 'PUBLISHED_AUTO' &&
+          v.queueHealth?.latestJobStatus !== 'NEEDS_RECONCILIATION' && (
+            <button
+              type="button"
+              disabled={
+                busyActionId === v.id ||
+                Boolean(v.queueHealth && !v.queueHealth.autoPublishSupported)
+              }
+              title={
+                v.queueHealth && !v.queueHealth.autoPublishSupported
+                  ? v.queueHealth.autoPublishUnsupportedReason ||
+                    'Format not supported for auto-publish'
+                  : undefined
+              }
+              onClick={() => handleQueueJob(v.id)}
+              className={`${btnBase} bg-[#EE4216] hover:bg-[#FF5226] disabled:opacity-45 disabled:cursor-not-allowed text-white font-extrabold`}
+            >
+              <Play className="w-3.5 h-3.5 shrink-0" />
+              <span className="break-words">
+                {v.status === 'FAILED' || v.queueHealth?.isOrphanedScheduled
+                  ? 'Retry Auto-Publish'
+                  : v.status === 'SCHEDULED' && v.queueHealth?.hasActiveJob
+                  ? 'Queued for Auto-Publish'
+                  : 'Schedule Auto-Publish'}{' '}
+                → {acc?.displayName || adapter.name}
+              </span>
+            </button>
+          )}
+
+        {canManualHandoff && !isArchived && (
+          <button
+            type="button"
+            onClick={() => openManualHandoff(v)}
+            className={`${btnBase} bg-[#F5C518]/15 hover:bg-[#F5C518]/25 border border-[#F5C518]/35 text-[#F5C518] font-bold`}
+          >
+            <Download className="w-3.5 h-3.5 shrink-0" />
+            <span>Manual Handoff</span>
+          </button>
+        )}
+
+        {canManageDrafts && !published && !isArchived && (
+          <button
+            type="button"
+            disabled={busyActionId === v.id}
+            onClick={() => handleArchive(v)}
+            className={`${btnBase} bg-[#1A1A22] hover:bg-rose-500/20 border border-[#2B2B38] hover:border-rose-500/40 text-zinc-400 hover:text-rose-200 font-bold`}
+          >
+            <Archive className="w-3.5 h-3.5 shrink-0" />
+            <span>Archive</span>
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  const renderVariantFullCard = (v: ApiVariant, mode: 'card' | 'dialog' = 'card') => {
     const acc = accounts.find((a) => a.id === v.accountId);
     const camp = campaigns.find((c) => c.id === v.campaignId);
     const adapter = adapterRegistry.get(v.platformId.toLowerCase() as PlatformId);
@@ -663,30 +783,40 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
     const blockers = unresolvedFlags.filter((f) => f.severity === 'blocker');
     const attachedAssets = assets.filter((a) => v.assetIds.includes(a.id));
     const liveUrl = v.externalPostUrl || v.liveManualUrl;
+    const isDialog = mode === 'dialog';
 
     return (
       <div
         key={v.id}
-        className={`rounded-[22px] bg-[#111115] border p-5 space-y-4 ${
-          v.status === 'NEEDS_PRODUCTION'
-            ? 'border-[#EE4216]/50'
-            : isArchived
-            ? 'border-[#1E1E26] opacity-75'
-            : 'border-[#22222B]'
-        }`}
+        className={
+          isDialog
+            ? 'space-y-4 min-w-0 w-full'
+            : `rounded-[22px] bg-[#111115] border p-4 sm:p-5 space-y-4 min-w-0 ${
+                v.status === 'NEEDS_PRODUCTION'
+                  ? 'border-[#EE4216]/50'
+                  : isArchived
+                  ? 'border-[#1E1E26] opacity-75'
+                  : 'border-[#22222B]'
+              }`
+        }
       >
-        <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
-          <div className="flex items-start gap-3.5 min-w-0 flex-1">
+        {/* Full-Width Header & Content (never squeezed by action buttons) */}
+        <div className="flex items-start gap-3 min-w-0 w-full">
+          <div className="shrink-0">
             <PlatformBadge platformId={v.platformId} size="md" />
-            <div className="min-w-0 flex-1 space-y-1.5">
-              {/* Exact Destination Line */}
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-sm font-extrabold text-white">
+          </div>
+          <div className="min-w-0 flex-1 space-y-2">
+            {/* Exact Destination Line */}
+            <div className="space-y-1.5 min-w-0">
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 min-w-0">
+                <span className="text-sm font-extrabold text-white break-words">
                   {workspace.name} · {adapter.name} · {acc?.displayName || v.platformId}
                 </span>
                 {acc?.handle && (
-                  <span className="text-xs font-mono text-zinc-400">({acc.handle})</span>
+                  <span className="text-xs font-mono text-zinc-400 break-all">({acc.handle})</span>
                 )}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
                 {acc && <ConnectionStatePill state={acc.connectionState} />}
                 <VariantStatusPill status={v.status} />
                 <span className="px-2 py-0.5 rounded bg-[#1A1A22] border border-[#2B2B38] text-[10px] font-mono text-zinc-300">
@@ -694,246 +824,231 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
                   {isCurrentApproved ? ` · Approved v${v.approvedVersion}` : ''}
                 </span>
               </div>
+            </div>
 
-              <p className="text-xs font-bold text-zinc-100">{v.headline || camp?.title}</p>
-              <p className="text-xs text-zinc-300 whitespace-pre-line leading-relaxed">
-                {v.caption}
+            <p className="text-sm sm:text-xs font-bold text-zinc-100 break-words">
+              {v.headline || camp?.title}
+            </p>
+            <p className="text-xs text-zinc-300 whitespace-pre-line leading-relaxed break-words">
+              {v.caption}
+            </p>
+            {v.hashtags.length > 0 && (
+              <p className="text-xs font-mono text-sky-400 break-words">
+                {v.hashtags.join(' ')}
               </p>
-              {v.hashtags.length > 0 && (
-                <p className="text-xs font-mono text-sky-400">{v.hashtags.join(' ')}</p>
-              )}
+            )}
 
-              {/* Planned vs Actual Time in Workspace TZ */}
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-zinc-400 pt-1">
-                <span className="inline-flex items-center gap-1">
-                  <Clock className="w-3 h-3 text-sky-400" />
-                  <strong className="text-zinc-300">Planned:</strong>{' '}
-                  {formatDateTimeInTz(v.scheduledFor, tz)}
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <CheckCircle2
-                    className={`w-3 h-3 ${v.publishedAt ? 'text-[#4ADE80]' : 'text-zinc-600'}`}
-                  />
-                  <strong className="text-zinc-300">Actual Published:</strong>{' '}
+            {/* Planned vs Actual Time in Workspace TZ */}
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-zinc-400 pt-1">
+              <span className="inline-flex items-center gap-1 min-w-0">
+                <Clock className="w-3 h-3 text-sky-400 shrink-0" />
+                <strong className="text-zinc-300">Planned:</strong>{' '}
+                <span>{formatDateTimeInTz(v.scheduledFor, tz)}</span>
+              </span>
+              <span className="inline-flex items-center gap-1 min-w-0">
+                <CheckCircle2
+                  className={`w-3 h-3 shrink-0 ${v.publishedAt ? 'text-[#4ADE80]' : 'text-zinc-600'}`}
+                />
+                <strong className="text-zinc-300">Actual Published:</strong>{' '}
+                <span>
                   {v.publishedAt ? formatDateTimeInTz(v.publishedAt, tz) : 'Not published yet'}
                 </span>
-                <span>Format: {v.formatId}</span>
-                <span>Media: {attachedAssets.length} file(s)</span>
-              </div>
+              </span>
+              <span>Format: {v.formatId}</span>
+              <span>Media: {attachedAssets.length} file(s)</span>
+            </div>
 
-              {/* Exact Needs Production Validation Errors & Direct Fix Links */}
-              {unresolvedFlags.length > 0 && !isArchived && (
-                <div className="mt-2 rounded-2xl bg-[#EE4216]/10 border border-[#EE4216]/35 p-3.5 space-y-2">
-                  <div className="flex items-center gap-2 text-xs font-extrabold text-[#FF7652]">
-                    <AlertTriangle className="w-4 h-4 shrink-0" />
-                    <span>
-                      {blockers.length > 0
-                        ? `${blockers.length} Validation Error${
-                            blockers.length === 1 ? '' : 's'
-                          } Blocking Approval`
-                        : 'Production Warnings'}
-                    </span>
-                  </div>
-                  <div className="space-y-2">
-                    {unresolvedFlags.map((flag, idx) => {
-                      const { fixLabel, fixTarget } = defaultFixForFlag(flag);
-                      return (
-                        <div
-                          key={flag.id || `${flag.code}-${idx}`}
-                          className="rounded-xl bg-[#14141A] border border-[#2C2C38] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <p className="text-xs font-bold text-white">{flag.label}</p>
-                            <p className="text-[11px] text-zinc-300 mt-0.5">{flag.detail}</p>
-                          </div>
-                          {canManageDrafts && !published && (
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => openEditDraft(v, fixTarget)}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EE4216] hover:bg-[#FF5226] text-white text-[11px] font-extrabold"
-                              >
-                                {fixLabel}
-                                <ArrowRight className="w-3.5 h-3.5" />
-                              </button>
-                              {flag.code === 'needs_video_asset' && (
-                                <button
-                                  type="button"
-                                  onClick={() => openEditDraft(v, 'format')}
-                                  className="px-2.5 py-1.5 rounded-lg bg-[#1F1F2A] hover:bg-[#2A2A38] text-zinc-200 text-[11px] font-bold"
-                                >
-                                  Change format
-                                </button>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {/* Publishing Outcome, Actionable Failure, Blocked Job or Unsupported Format Notice */}
-              {!published &&
-                !isArchived &&
-                (v.queueHealth?.actionableIssue ||
-                  v.lastErrorDetail ||
-                  (isCurrentApproved &&
-                    acc?.eligibility.eligibleForAutoPublish &&
-                    v.queueHealth &&
-                    !v.queueHealth.autoPublishSupported)) && (
-                  <div
-                    className={`mt-2 rounded-2xl border p-3.5 space-y-1.5 ${
-                      v.status === 'FAILED' || v.queueHealth?.latestJobStatus === 'NEEDS_RECONCILIATION'
-                        ? 'bg-rose-500/10 border-rose-500/40'
-                        : 'bg-amber-500/10 border-amber-500/40'
-                    }`}
-                  >
-                    <div
-                      className={`flex items-center gap-2 text-xs font-extrabold ${
-                        v.status === 'FAILED' || v.queueHealth?.latestJobStatus === 'NEEDS_RECONCILIATION'
-                          ? 'text-rose-300'
-                          : 'text-amber-300'
-                      }`}
-                    >
-                      <AlertTriangle className="w-4 h-4 shrink-0" />
-                      <span>
-                        {v.queueHealth?.latestJobStatus === 'NEEDS_RECONCILIATION'
-                          ? 'Uncertain Provider Outcome — Verify Before Retrying'
-                          : v.status === 'FAILED'
-                          ? `Auto-Publish Failed${
-                              v.queueHealth?.latestJobErrorCode || v.lastErrorCode
-                                ? ` (${v.queueHealth?.latestJobErrorCode || v.lastErrorCode})`
-                                : ''
-                            }`
-                          : v.queueHealth?.isOrphanedScheduled
-                          ? 'Blocked — Marked Scheduled Without an Active Publishing Job'
-                          : v.queueHealth?.isOverdue && !v.queueHealth.workerHealthy
-                          ? 'Overdue — Publishing Worker Is Offline'
-                          : v.queueHealth?.activeJobStatus === 'RETRY_SCHEDULED'
-                          ? 'Temporary Provider Error — Automatic Retry Scheduled'
-                          : 'Auto-Publish Format Blocked — Use Manual Handoff'}
-                      </span>
-                    </div>
-                    <p className="text-xs text-zinc-200">
-                      {v.queueHealth?.actionableIssue ||
-                        v.lastErrorDetail ||
-                        v.queueHealth?.autoPublishUnsupportedReason}
-                    </p>
-                    {v.lastAttemptAt && (
-                      <p className="text-[11px] text-zinc-400">
-                        Last attempt: {formatDateTimeInTz(v.lastAttemptAt, tz)}
-                      </p>
-                    )}
-                  </div>
-                )}
-
-              {liveUrl && (
+            {liveUrl && (
+              <div className="pt-1">
                 <a
                   href={liveUrl}
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#4ADE80]/15 border border-[#4ADE80]/35 text-[#4ADE80] text-xs font-extrabold hover:bg-[#4ADE80]/25"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#4ADE80]/15 border border-[#4ADE80]/35 text-[#4ADE80] text-xs font-extrabold hover:bg-[#4ADE80]/25 break-all max-w-full"
                 >
-                  <Link2 className="w-3.5 h-3.5" />
-                  View Live Post
-                  <ExternalLink className="w-3 h-3" />
+                  <Link2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>View Live Post</span>
+                  <ExternalLink className="w-3 h-3 shrink-0" />
                 </a>
-              )}
-            </div>
-          </div>
-
-          {/* Action Buttons */}
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {canManageDrafts && !published && !isArchived && (
-              <button
-                type="button"
-                onClick={() =>
-                  openEditDraft(
-                    v,
-                    blockers.length > 0 ? defaultFixForFlag(blockers[0]).fixTarget : 'caption'
-                  )
-                }
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#1A1A22] hover:bg-[#252532] border border-[#2D2D3B] text-xs font-bold text-zinc-200"
-              >
-                <Edit3 className="w-3.5 h-3.5" /> Edit Draft
-              </button>
-            )}
-
-            {canFinalApprove && !isCurrentApproved && !isArchived && blockers.length === 0 && (
-              <button
-                type="button"
-                disabled={busyActionId === v.id}
-                onClick={() => handleApprove(v.id)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#4ADE80]/15 hover:bg-[#4ADE80]/25 border border-[#4ADE80]/40 text-[#4ADE80] text-xs font-bold"
-              >
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                Approve for {acc?.displayName || adapter.name}
-              </button>
-            )}
-
-            {canPublish &&
-              isCurrentApproved &&
-              !isArchived &&
-              acc?.eligibility.eligibleForAutoPublish &&
-              v.status !== 'PUBLISHED_AUTO' &&
-              v.queueHealth?.latestJobStatus !== 'NEEDS_RECONCILIATION' && (
-                <button
-                  type="button"
-                  disabled={
-                    busyActionId === v.id ||
-                    Boolean(v.queueHealth && !v.queueHealth.autoPublishSupported)
-                  }
-                  title={
-                    v.queueHealth && !v.queueHealth.autoPublishSupported
-                      ? v.queueHealth.autoPublishUnsupportedReason || 'Format not supported for auto-publish'
-                      : undefined
-                  }
-                  onClick={() => handleQueueJob(v.id)}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#EE4216] hover:bg-[#FF5226] disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-extrabold"
-                >
-                  <Play className="w-3.5 h-3.5" />{' '}
-                  {v.status === 'FAILED' || v.queueHealth?.isOrphanedScheduled
-                    ? 'Retry Auto-Publish'
-                    : v.status === 'SCHEDULED' && v.queueHealth?.hasActiveJob
-                    ? 'Queued for Auto-Publish'
-                    : 'Schedule Auto-Publish'}{' '}
-                  → {acc?.displayName || adapter.name}
-                </button>
-              )}
-
-            {canManualHandoff && !isArchived && (
-              <button
-                type="button"
-                onClick={() => openManualHandoff(v)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#F5C518]/15 hover:bg-[#F5C518]/25 border border-[#F5C518]/35 text-[#F5C518] text-xs font-bold"
-              >
-                <Download className="w-3.5 h-3.5" /> Manual Handoff
-              </button>
-            )}
-
-            {canManageDrafts && !published && !isArchived && (
-              <button
-                type="button"
-                disabled={busyActionId === v.id}
-                onClick={() => handleArchive(v)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#1A1A22] hover:bg-rose-500/20 border border-[#2B2B38] hover:border-rose-500/40 text-zinc-400 hover:text-rose-200 text-xs font-bold"
-              >
-                <Archive className="w-3.5 h-3.5" /> Archive
-              </button>
+              </div>
             )}
           </div>
         </div>
 
+        {/* Full-Width Validation Errors & Direct Fix Links */}
+        {unresolvedFlags.length > 0 && !isArchived && (
+          <div className="rounded-2xl bg-[#EE4216]/10 border border-[#EE4216]/35 p-3.5 space-y-2 w-full min-w-0">
+            <div className="flex items-center gap-2 text-xs font-extrabold text-[#FF7652]">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span className="break-words">
+                {blockers.length > 0
+                  ? `${blockers.length} Validation Error${
+                      blockers.length === 1 ? '' : 's'
+                    } Blocking Approval`
+                  : 'Production Warnings'}
+              </span>
+            </div>
+            <div className="space-y-2">
+              {unresolvedFlags.map((flag, idx) => {
+                const { fixLabel, fixTarget } = defaultFixForFlag(flag);
+                return (
+                  <div
+                    key={flag.id || `${flag.code}-${idx}`}
+                    className="rounded-xl bg-[#14141A] border border-[#2C2C38] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2.5 min-w-0"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-bold text-white break-words">{flag.label}</p>
+                      <p className="text-[11px] text-zinc-300 mt-0.5 break-words">{flag.detail}</p>
+                    </div>
+                    {canManageDrafts && !published && (
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => openEditDraft(v, fixTarget)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EE4216] hover:bg-[#FF5226] text-white text-[11px] font-extrabold"
+                        >
+                          {fixLabel}
+                          <ArrowRight className="w-3.5 h-3.5 shrink-0" />
+                        </button>
+                        {flag.code === 'needs_video_asset' && (
+                          <button
+                            type="button"
+                            onClick={() => openEditDraft(v, 'format')}
+                            className="px-2.5 py-1.5 rounded-lg bg-[#1F1F2A] hover:bg-[#2A2A38] text-zinc-200 text-[11px] font-bold"
+                          >
+                            Change format
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Full-Width Publishing Outcome, Failure Reason, Blocked Job or Unsupported Format Notice */}
+        {!published &&
+          !isArchived &&
+          (v.queueHealth?.actionableIssue ||
+            v.lastErrorDetail ||
+            (isCurrentApproved &&
+              acc?.eligibility.eligibleForAutoPublish &&
+              v.queueHealth &&
+              !v.queueHealth.autoPublishSupported)) && (
+            <div
+              className={`rounded-2xl border p-3.5 space-y-1.5 w-full min-w-0 ${
+                v.status === 'FAILED' || v.queueHealth?.latestJobStatus === 'NEEDS_RECONCILIATION'
+                  ? 'bg-rose-500/10 border-rose-500/40'
+                  : 'bg-amber-500/10 border-amber-500/40'
+              }`}
+            >
+              <div
+                className={`flex items-start gap-2 text-xs font-extrabold ${
+                  v.status === 'FAILED' || v.queueHealth?.latestJobStatus === 'NEEDS_RECONCILIATION'
+                    ? 'text-rose-300'
+                    : 'text-amber-300'
+                }`}
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span className="break-words min-w-0">
+                  {v.queueHealth?.latestJobStatus === 'NEEDS_RECONCILIATION'
+                    ? 'Uncertain Provider Outcome — Verify Before Retrying'
+                    : v.status === 'FAILED'
+                    ? `Auto-Publish Failed${
+                        v.queueHealth?.latestJobErrorCode || v.lastErrorCode
+                          ? ` (${v.queueHealth?.latestJobErrorCode || v.lastErrorCode})`
+                          : ''
+                      }`
+                    : v.queueHealth?.isOrphanedScheduled
+                    ? 'Blocked — Marked Scheduled Without an Active Publishing Job'
+                    : v.queueHealth?.isOverdue && !v.queueHealth.workerHealthy
+                    ? 'Overdue — Publishing Worker Is Offline'
+                    : v.queueHealth?.activeJobStatus === 'RETRY_SCHEDULED'
+                    ? 'Temporary Provider Error — Automatic Retry Scheduled'
+                    : 'Auto-Publish Format Blocked — Use Manual Handoff'}
+                </span>
+              </div>
+              <p className="text-xs text-zinc-200 break-words leading-relaxed">
+                {v.queueHealth?.actionableIssue ||
+                  v.lastErrorDetail ||
+                  v.queueHealth?.autoPublishUnsupportedReason}
+              </p>
+              {v.lastAttemptAt && (
+                <p className="text-[11px] text-zinc-400">
+                  Last attempt: {formatDateTimeInTz(v.lastAttemptAt, tz)}
+                </p>
+              )}
+            </div>
+          )}
+
+        {/* List-view Action Bar (Dialog renders actions in its own separate pinned footer) */}
+        {!isDialog && renderVariantActions(v, 'card')}
+
+        {/* Attached Media inside Dialog (full width, scrollable with content) */}
+        {isDialog && v.assetIds.length > 0 && (
+          <div className="rounded-2xl bg-[#15151C] border border-[#242430] p-3.5 sm:p-4 space-y-3 w-full min-w-0">
+            <p className="text-xs font-bold text-white">Attached Media ({attachedAssets.length})</p>
+            <div className="space-y-3">
+              {attachedAssets.map((asset) => (
+                <div
+                  key={asset.id}
+                  className="rounded-xl bg-[#111116] border border-[#262632] p-3 space-y-2.5 min-w-0"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 min-w-0">
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                      {asset.mediaType === 'IMAGE' ? (
+                        <img
+                          src={asset.downloadUrl}
+                          alt={asset.title}
+                          className="w-12 h-12 rounded-lg object-cover shrink-0 border border-white/10"
+                        />
+                      ) : (
+                        <div className="w-12 h-12 rounded-lg bg-[#1C1C26] flex items-center justify-center shrink-0">
+                          <Film className="w-5 h-5 text-sky-300" />
+                        </div>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-bold text-white break-words">{asset.title}</p>
+                        <p className="text-[10px] text-zinc-400 break-all">
+                          {asset.fileName} · {asset.aspectRatio}
+                          {asset.durationSec ? ` · ${asset.durationSec}s` : ''}
+                        </p>
+                      </div>
+                    </div>
+                    <a
+                      href={asset.downloadUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#1E1E28] hover:bg-[#2A2A38] text-xs font-bold text-white shrink-0"
+                    >
+                      <Download className="w-3.5 h-3.5" /> Download
+                    </a>
+                  </div>
+
+                  {asset.mediaType === 'VIDEO' && (
+                    <video
+                      src={asset.downloadUrl}
+                      controls
+                      playsInline
+                      className="w-full max-h-[360px] rounded-xl bg-black border border-white/10 object-contain"
+                    />
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* Comments & Request Changes */}
-        <div className="pt-3 border-t border-[#1E1E27] space-y-2">
+        <div className="pt-3 border-t border-[#1E1E27] space-y-2 min-w-0">
           {v.comments.length > 0 && (
             <div className="space-y-1.5">
               {v.comments.map((c) => (
                 <div
                   key={c.id}
-                  className={`rounded-xl px-3 py-2 text-xs border ${
+                  className={`rounded-xl px-3 py-2 text-xs border break-words ${
                     c.kind === 'APPROVAL_AUDIT'
                       ? 'bg-sky-500/10 border-sky-500/25 text-sky-200'
                       : c.kind === 'CHANGE_REQUEST'
@@ -945,38 +1060,40 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
                   <span className="text-[10px] opacity-70">
                     ({c.kind.replace(/_/g, ' ')} · {formatDateTimeInTz(c.createdAt, tz)})
                   </span>
-                  <p className="mt-0.5">{c.body}</p>
+                  <p className="mt-0.5 break-words">{c.body}</p>
                 </div>
               ))}
             </div>
           )}
 
           {!isArchived && (
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 min-w-0">
               <input
                 placeholder="Add review comment or request changes…"
                 value={commentDrafts[v.id] || ''}
                 onChange={(e) =>
                   setCommentDrafts((prev) => ({ ...prev, [v.id]: e.target.value }))
                 }
-                className="flex-1 min-w-[200px] rounded-xl bg-[#16161D] border border-[#282834] px-3 py-2 text-xs text-white"
+                className="w-full sm:flex-1 min-w-0 rounded-xl bg-[#16161D] border border-[#282834] px-3 py-2 text-xs text-white"
               />
-              <button
-                type="button"
-                disabled={busyActionId === v.id}
-                onClick={() => handlePostComment(v.id, false)}
-                className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-[#1D1D26] hover:bg-[#272736] text-xs font-bold text-zinc-200"
-              >
-                <MessageSquare className="w-3.5 h-3.5" /> Comment
-              </button>
-              <button
-                type="button"
-                disabled={busyActionId === v.id}
-                onClick={() => handlePostComment(v.id, true)}
-                className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-[#F5C518]/15 hover:bg-[#F5C518]/25 border border-[#F5C518]/35 text-[#F5C518] text-xs font-bold"
-              >
-                <Send className="w-3.5 h-3.5" /> Request Changes
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busyActionId === v.id}
+                  onClick={() => handlePostComment(v.id, false)}
+                  className="inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl bg-[#1D1D26] hover:bg-[#272736] text-xs font-bold text-zinc-200 flex-1 sm:flex-none"
+                >
+                  <MessageSquare className="w-3.5 h-3.5 shrink-0" /> Comment
+                </button>
+                <button
+                  type="button"
+                  disabled={busyActionId === v.id}
+                  onClick={() => handlePostComment(v.id, true)}
+                  className="inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl bg-[#F5C518]/15 hover:bg-[#F5C518]/25 border border-[#F5C518]/35 text-[#F5C518] text-xs font-bold flex-1 sm:flex-none"
+                >
+                  <Send className="w-3.5 h-3.5 shrink-0" /> Request Changes
+                </button>
+              </div>
             </div>
           )}
         </div>
@@ -1275,81 +1392,51 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
         </div>
       )}
 
-      {/* Clicked Calendar Entry Detail Modal */}
+      {/* Clicked Calendar Entry Detail Modal (Viewport-capped, Full-Width Content, Separate Responsive Footer) */}
       {selectedVariant && (
-        <div className="fixed inset-0 z-40 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-          <div className="w-full max-w-3xl rounded-[26px] bg-[#101014] border border-[#2A2A36] p-5 space-y-4 shadow-2xl my-auto">
-            <div className="flex items-center justify-between pb-2 border-b border-[#1E1E27]">
-              <span className="text-xs font-bold uppercase tracking-wider text-zinc-400">
+        <div
+          className="fixed inset-0 z-40 bg-black/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSelectedVariantId(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Post Details"
+            data-testid="post-details-dialog"
+            className="w-full max-w-3xl max-h-full rounded-[22px] sm:rounded-[26px] bg-[#101014] border border-[#2A2A36] shadow-2xl flex flex-col overflow-hidden"
+          >
+            {/* Always-Visible Pinned Header */}
+            <div className="shrink-0 flex items-center justify-between gap-3 px-4 py-3 sm:px-5 sm:py-3.5 border-b border-[#1E1E27] bg-[#13131A]">
+              <span className="text-xs font-bold uppercase tracking-wider text-zinc-300 min-w-0 truncate">
                 Post Details · {workspace.name} ({tz})
               </span>
               <button
                 type="button"
+                aria-label="Close Post Details"
                 onClick={() => setSelectedVariantId(null)}
-                className="p-1.5 rounded-lg bg-[#1A1A22] text-zinc-400 hover:text-white"
+                className="shrink-0 p-1.5 rounded-lg bg-[#1C1C26] hover:bg-[#282838] text-zinc-300 hover:text-white"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            {renderVariantFullCard(selectedVariant)}
+            {/* Scrollable Full-Width Body (never covered by footer) */}
+            <div
+              data-testid="post-details-body"
+              className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-4 sm:p-5 space-y-4"
+            >
+              {renderVariantFullCard(selectedVariant, 'dialog')}
+            </div>
 
-            {/* Attached Media Previews inside Detail Inspector (with playable MP4 video preview) */}
-            {selectedVariant.assetIds.length > 0 && (
-              <div className="rounded-2xl bg-[#15151C] border border-[#242430] p-4 space-y-3">
-                <p className="text-xs font-bold text-white">Attached Media</p>
-                <div className="space-y-3">
-                  {assets
-                    .filter((a) => selectedVariant.assetIds.includes(a.id))
-                    .map((asset) => (
-                      <div
-                        key={asset.id}
-                        className="rounded-xl bg-[#111116] border border-[#262632] p-3 space-y-2.5"
-                      >
-                        <div className="flex items-center justify-between gap-3">
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            {asset.mediaType === 'IMAGE' ? (
-                              <img
-                                src={asset.downloadUrl}
-                                alt={asset.title}
-                                className="w-12 h-12 rounded-lg object-cover shrink-0 border border-white/10"
-                              />
-                            ) : (
-                              <div className="w-12 h-12 rounded-lg bg-[#1C1C26] flex items-center justify-center shrink-0">
-                                <Film className="w-5 h-5 text-sky-300" />
-                              </div>
-                            )}
-                            <div className="min-w-0">
-                              <p className="text-xs font-bold text-white truncate">{asset.title}</p>
-                              <p className="text-[10px] text-zinc-400 truncate">
-                                {asset.fileName} · {asset.aspectRatio}
-                                {asset.durationSec ? ` · ${asset.durationSec}s` : ''}
-                              </p>
-                            </div>
-                          </div>
-                          <a
-                            href={asset.downloadUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#1E1E28] hover:bg-[#2A2A38] text-xs font-bold text-white shrink-0"
-                          >
-                            <Download className="w-3.5 h-3.5" /> Download
-                          </a>
-                        </div>
-
-                        {asset.mediaType === 'VIDEO' && (
-                          <video
-                            src={asset.downloadUrl}
-                            controls
-                            playsInline
-                            className="w-full max-h-[360px] rounded-xl bg-black border border-white/10 object-contain"
-                          />
-                        )}
-                      </div>
-                    ))}
-                </div>
-              </div>
-            )}
+            {/* Separate Pinned Responsive Action Footer */}
+            <div
+              data-testid="post-details-footer"
+              className="shrink-0 border-t border-[#1E1E27] bg-[#13131A] px-4 py-3 sm:px-5 sm:py-3.5"
+            >
+              {renderVariantActions(selectedVariant, 'dialogFooter')}
+            </div>
           </div>
         </div>
       )}

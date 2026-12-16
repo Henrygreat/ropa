@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
   PutObjectCommand,
@@ -246,6 +247,53 @@ export async function mediaObjectExists(params: {
 
   const localPath = resolveLocalPathForKey(params.storageKey);
   return fs.existsSync(localPath);
+}
+
+/**
+ * Deletes an exact stored object from private Cloudflare R2 or local disk.
+ * - Treats already-missing objects (404/NoSuchKey or ENOENT) as idempotent success so stale entries
+ *   and interrupted deletion retries can always finish cleanly.
+ * - Rethrows real storage/network/permission failures so the caller keeps the DB row intact & retriable.
+ */
+export async function deleteMediaObject(params: {
+  storageBackend: StorageBackend;
+  storageKey: string;
+}): Promise<{ deleted: boolean; alreadyMissing: boolean }> {
+  if (params.storageBackend === 'R2') {
+    const { client, cfg } = getS3Client();
+    const existed = await mediaObjectExists(params);
+    if (!existed) {
+      return { deleted: false, alreadyMissing: true };
+    }
+    try {
+      await client.send(
+        new DeleteObjectCommand({
+          Bucket: cfg.bucket!,
+          Key: params.storageKey,
+        })
+      );
+      return { deleted: true, alreadyMissing: false };
+    } catch (err) {
+      if (isNotFoundS3Error(err)) {
+        return { deleted: false, alreadyMissing: true };
+      }
+      throw err;
+    }
+  }
+
+  const localPath = resolveLocalPathForKey(params.storageKey);
+  if (!fs.existsSync(localPath)) {
+    return { deleted: false, alreadyMissing: true };
+  }
+  try {
+    fs.unlinkSync(localPath);
+    return { deleted: true, alreadyMissing: false };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return { deleted: false, alreadyMissing: true };
+    }
+    throw err;
+  }
 }
 
 async function bodyToBuffer(body: unknown): Promise<Buffer> {

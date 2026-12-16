@@ -5,6 +5,7 @@ export type WorkspaceCapability =
   | 'workspace:read'
   | 'content:upload_media'
   | 'content:approve_media'
+  | 'content:delete_media'
   | 'content:comment_or_request_changes'
   | 'content:manage_drafts'
   | 'content:manual_handoff'
@@ -39,6 +40,7 @@ export function computeCapabilities(
     'workspace:read': true,
     'content:upload_media': true, // All roles including Client Reviewer may upload material
     'content:approve_media': isAdmin || isAccountManager,
+    'content:delete_media': isAdmin || isAccountManager,
     'content:comment_or_request_changes': true,
     'content:manage_drafts': isAdmin || isAccountManager,
     'content:manual_handoff': isAdmin || isAccountManager,

@@ -2315,6 +2315,7 @@ async function main() {
       const { migrateLocalAssetsToR2 } = await import('../server/scripts/migrateMediaToR2.js');
 
       const r2Store = new Map<string, { body: Buffer; contentType: string }>();
+      let failR2Deletes = false;
       const r2Server = httpMod.createServer((req, res) => {
         const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
         const keyPath = decodeURIComponent(parsedUrl.pathname.replace(/^\/+/, ''));
@@ -2373,6 +2374,18 @@ async function main() {
             'Content-Length': String(item.body.length),
           });
           res.end(item.body);
+          return;
+        }
+
+        if (req.method === 'DELETE') {
+          if (failR2Deletes) {
+            res.writeHead(403, { 'Content-Type': 'application/xml' });
+            res.end('<Error><Code>AccessDenied</Code><Message>Simulated R2 delete permission error</Message></Error>');
+            return;
+          }
+          r2Store.delete(keyPath);
+          res.writeHead(204);
+          res.end();
           return;
         }
 
@@ -2593,6 +2606,205 @@ async function main() {
         pass(
           'Cloudflare R2 Persistent Storage E2E (Private Bucket, JPEG Upload, Redeploy Survival, Presigned Worker Read & Local Migration)',
           'JPEG stored in private R2 (anon=403, cross-workspace=403), survived wiped local disk + fresh server redeploy with identical SHA-256, worker minted short-lived presigned R2 URL (X-Amz-Expires=900) & published IG post, migration moved readable local file to R2 & flagged missing file MISSING_REPLACEMENT_REQUIRED -> restored via /replace'
+        );
+
+        // T13: Content Bank Delete File E2E
+        // 1) Duplicate LoveWorld Telford Invite entries: deleting #1 leaves #2 & its R2 file intact
+        const inv1Fd = new FormData();
+        inv1Fd.append('file', new Blob([jpegBytes], { type: 'image/jpeg' }), 'loveworld-telford-invite-1.jpg');
+        inv1Fd.append('title', 'LoveWorld Telford Invite');
+        const inv1Up = await reqJson(redeployedUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/assets`, undefined, {
+          formData: inv1Fd,
+        });
+        assert.equal(inv1Up.status, 201);
+        const inv1 = inv1Up.json.asset;
+
+        const inv2Fd = new FormData();
+        inv2Fd.append('file', new Blob([jpegBytes], { type: 'image/jpeg' }), 'loveworld-telford-invite-2.jpg');
+        inv2Fd.append('title', 'LoveWorld Telford Invite');
+        const inv2Up = await reqJson(redeployedUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/assets`, undefined, {
+          formData: inv2Fd,
+        });
+        assert.equal(inv2Up.status, 201);
+        const inv2 = inv2Up.json.asset;
+
+        // Approve inv1 to confirm approved files can also be deleted when unused
+        await reqJson(redeployedUrl, adminJar, 'PATCH', `/api/workspaces/${lwWs.id}/assets/${inv1.id}/approval`, {
+          approvedByEncif: true,
+        });
+
+        // Cross-workspace user CANNOT delete LoveWorld Telford asset (403)
+        const crossWsDel = await reqJson(
+          redeployedUrl,
+          reviewerJar,
+          'DELETE',
+          `/api/workspaces/${lwWs.id}/assets/${inv1.id}`
+        );
+        assert.equal(crossWsDel.status, 403);
+
+        // Delete ONLY duplicate #1
+        const delInv1 = await reqJson(
+          redeployedUrl,
+          adminJar,
+          'DELETE',
+          `/api/workspaces/${lwWs.id}/assets/${inv1.id}`
+        );
+        assert.equal(delInv1.status, 200);
+        assert.equal(delInv1.json.deleted, true);
+        assert.equal(delInv1.json.storageDeleted, true);
+        assert.equal(r2Store.has(`rupa-media-private/${inv1.storageKey}`), false);
+
+        // Entry #2 and its R2 file remain 100% intact after refresh!
+        const snapAfterDel1 = await reqJson(redeployedUrl, adminJar, 'GET', `/api/workspaces/${lwWs.id}/snapshot`);
+        assert.ok(!snapAfterDel1.json.assets.some((a: any) => a.id === inv1.id));
+        assert.ok(snapAfterDel1.json.assets.some((a: any) => a.id === inv2.id));
+        assert.equal(r2Store.has(`rupa-media-private/${inv2.storageKey}`), true);
+        const inv2Open = await fetch(`${redeployedUrl}/api/media/${inv2.id}/file`, {
+          headers: { Cookie: adminJar.header() },
+        });
+        assert.equal(inv2Open.status, 200);
+
+        // 2) Shared-object preservation: clone DB row sharing inv2's exact R2 key -> deleting clone preserves R2 object!
+        const sharedClone = await prisma.contentAsset.create({
+          data: {
+            workspaceId: lwWs.id,
+            title: 'LoveWorld Telford Invite (Shared Key Copy)',
+            mediaType: 'IMAGE',
+            aspectRatio: '4:5',
+            resolution: '120x150',
+            storageBackend: 'R2',
+            storageKey: inv2.storageKey,
+            storageStatus: 'AVAILABLE',
+            fileName: 'shared-copy.jpg',
+            mimeType: 'image/jpeg',
+            sizeBytes: jpegBytes.length,
+            tags: ['IMAGE'],
+          },
+        });
+        const delShared = await reqJson(
+          redeployedUrl,
+          adminJar,
+          'DELETE',
+          `/api/workspaces/${lwWs.id}/assets/${sharedClone.id}`
+        );
+        assert.equal(delShared.status, 200);
+        assert.equal(delShared.json.sharedObjectPreserved, true);
+        assert.equal(delShared.json.storageDeleted, false);
+        assert.equal(r2Store.has(`rupa-media-private/${inv2.storageKey}`), true);
+
+        // 3) Delete unused R2 object (inv2) -> storage failure keeps entry retriable, retry removes R2 object & card!
+        failR2Deletes = true;
+        const delInv2Fail = await reqJson(
+          redeployedUrl,
+          adminJar,
+          'DELETE',
+          `/api/workspaces/${lwWs.id}/assets/${inv2.id}`
+        );
+        failR2Deletes = false;
+        assert.equal(delInv2Fail.status, 502);
+        assert.equal(delInv2Fail.json.code, 'STORAGE_DELETE_FAILED');
+        assert.equal(delInv2Fail.json.retriable, true);
+        assert.ok(await prisma.contentAsset.findUnique({ where: { id: inv2.id } }));
+
+        const delInv2Retry = await reqJson(
+          redeployedUrl,
+          adminJar,
+          'DELETE',
+          `/api/workspaces/${lwWs.id}/assets/${inv2.id}`
+        );
+        assert.equal(delInv2Retry.status, 200);
+        assert.equal(delInv2Retry.json.storageDeleted, true);
+        assert.equal(r2Store.has(`rupa-media-private/${inv2.storageKey}`), false);
+        const snapAfterDel2 = await reqJson(redeployedUrl, adminJar, 'GET', `/api/workspaces/${lwWs.id}/snapshot`);
+        assert.ok(!snapAfterDel2.json.assets.some((a: any) => a.id === inv2.id));
+
+        // 4) Scheduled post attachment is protected (409 ASSET_IN_USE with link to affected scheduled post)
+        const schedFd = new FormData();
+        schedFd.append('file', new Blob([jpegBytes], { type: 'image/jpeg' }), 'scheduled-protected.jpg');
+        schedFd.append('title', 'Scheduled Post Protected Flyer');
+        const schedAssetUp = await reqJson(redeployedUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/assets`, undefined, {
+          formData: schedFd,
+        });
+        const schedAsset = schedAssetUp.json.asset;
+
+        const schedCamp = await reqJson(redeployedUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/campaigns`, {
+          title: 'Protected Scheduled Campaign',
+          coreIdea: 'Ensure scheduled attachment cannot be deleted.',
+          variants: [
+            {
+              accountId: lwIgConnectedTest.id,
+              platformId: 'INSTAGRAM',
+              formatId: 'ig_carousel',
+              headline: 'Sunday Scheduled Invite',
+              caption: 'Protected by active scheduled job.',
+              hashtags: ['#LoveWorldTelford'],
+              assetIds: [schedAsset.id],
+              scheduledFor: new Date(Date.now() + 7200_000).toISOString(),
+              submitForApproval: true,
+            },
+          ],
+        });
+        const schedVarId = schedCamp.json.variants[0].id;
+        await reqJson(redeployedUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/variants/${schedVarId}/approve`);
+        await reqJson(redeployedUrl, adminJar, 'POST', `/api/workspaces/${lwWs.id}/variants/${schedVarId}/queue`);
+
+        const blockedDel = await reqJson(
+          redeployedUrl,
+          adminJar,
+          'DELETE',
+          `/api/workspaces/${lwWs.id}/assets/${schedAsset.id}`
+        );
+        assert.equal(blockedDel.status, 409);
+        assert.equal(blockedDel.json.code, 'ASSET_IN_USE');
+        assert.ok(
+          blockedDel.json.references.some((r: any) => r.kind === 'variant' && r.id === schedVarId && r.status === 'SCHEDULED'),
+          'Expected reference to scheduled variant in 409 response'
+        );
+        assert.equal(r2Store.has(`rupa-media-private/${schedAsset.storageKey}`), true);
+
+        // 5) Stale entry with missing file can be removed cleanly (alreadyMissing=true)
+        const staleEntry = await prisma.contentAsset.create({
+          data: {
+            workspaceId: lwWs.id,
+            title: 'Stale Broken Preview Entry',
+            mediaType: 'IMAGE',
+            aspectRatio: '4:5',
+            resolution: '1080x1350',
+            storageBackend: 'R2',
+            storageKey: `workspaces/${lwWs.id}/content-bank/2026/12/missing-object.jpg`,
+            storageStatus: 'MISSING_REPLACEMENT_REQUIRED',
+            fileName: 'missing-object.jpg',
+            mimeType: 'image/jpeg',
+            sizeBytes: 999,
+            tags: ['IMAGE'],
+          },
+        });
+        const staleDel = await reqJson(
+          redeployedUrl,
+          adminJar,
+          'DELETE',
+          `/api/workspaces/${lwWs.id}/assets/${staleEntry.id}`
+        );
+        assert.equal(staleDel.status, 200);
+        assert.equal(staleDel.json.deleted, true);
+        assert.equal(staleDel.json.alreadyMissing, true);
+        assert.equal(await prisma.contentAsset.findUnique({ where: { id: staleEntry.id } }), null);
+
+        // Also verify Client Reviewer inside ws1 cannot delete ws1 media (403)
+        const ws1Assets = await prisma.contentAsset.findMany({ where: { workspaceId: ws1Id }, take: 1 });
+        if (ws1Assets.length > 0) {
+          const revSameWsDel = await reqJson(
+            redeployedUrl,
+            reviewerJar,
+            'DELETE',
+            `/api/workspaces/${ws1Id}/assets/${ws1Assets[0].id}`
+          );
+          assert.equal(revSameWsDel.status, 403);
+        }
+
+        pass(
+          'Content Bank Delete File E2E (Duplicate Safety, Shared Key Preservation, Retriable R2 Delete, Scheduled Protection, Stale Cleanup & Cross-Workspace RBAC)',
+          'Duplicate Invite #1 deleted while #2+R2 file intact, shared-key copy preserved R2 object, transient R2 503->502 kept entry retriable then retry deleted R2+DB, scheduled attachment blocked (409+variant link), stale missing entry removed (alreadyMissing=true), other-workspace & reviewer=403'
         );
       } finally {
         if (redeployedServer) {

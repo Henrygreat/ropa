@@ -51,6 +51,7 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [loadingSnapshot, setLoadingSnapshot] = useState(false);
   const [pendingOAuthToken, setPendingOAuthToken] = useState<string | null>(null);
+  const [focusedCalendarVariantId, setFocusedCalendarVariantId] = useState<string | null>(null);
 
   const navigatePath = useCallback((nextPath: string) => {
     const normalized = nextPath.replace(/\/+$/, '') || '/';
@@ -380,6 +381,8 @@ export function App() {
             {activeTab === 'calendar' && (
               <CalendarAndQueue
                 snapshot={snapshot}
+                initialSelectedVariantId={focusedCalendarVariantId}
+                onClearInitialVariant={() => setFocusedCalendarVariantId(null)}
                 onRefreshSnapshot={refreshSnapshot}
                 onNotify={showToast}
               />
@@ -404,6 +407,11 @@ export function App() {
                   await refreshSnapshot();
                 }}
                 onSelectWorkspace={setActiveWorkspaceId}
+                onNavigate={(t) => setActiveTab(t as NavTab)}
+                onOpenVariantInCalendar={(variantId) => {
+                  setFocusedCalendarVariantId(variantId);
+                  setActiveTab('calendar');
+                }}
                 onNotify={showToast}
               />
             )}

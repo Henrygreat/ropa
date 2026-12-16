@@ -338,6 +338,22 @@ function readCsrfCookie(): string {
   return match ? decodeURIComponent(match[1]) : '';
 }
 
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  data?: unknown;
+
+  constructor(message: string, status: number, data?: unknown) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.data = data;
+    if (data && typeof data === 'object' && 'code' in data && typeof (data as { code: unknown }).code === 'string') {
+      this.code = (data as { code: string }).code;
+    }
+  }
+}
+
 export async function apiRequest<T>(
   path: string,
   options: RequestInit = {}
@@ -371,7 +387,7 @@ export async function apiRequest<T>(
       json && typeof json === 'object' && 'error' in json && typeof (json as { error: unknown }).error === 'string'
         ? (json as { error: string }).error
         : `Request failed (${res.status})`;
-    throw new Error(message);
+    throw new ApiError(message, res.status, json);
   }
 
   return json as T;

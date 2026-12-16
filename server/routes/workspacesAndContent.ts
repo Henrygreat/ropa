@@ -13,6 +13,7 @@ import { resolveWorkspaceAccess } from '../rbac.js';
 import { evaluatePublishEligibility, PROVIDER_CATALOG } from '../oauthProviders.js';
 import { convertBufferToJpeg, verifySignedMediaParams } from '../mediaSigning.js';
 import {
+  deleteMediaObject,
   getMediaObjectBuffer,
   MediaObjectMissingError,
   mediaObjectExists,
@@ -789,6 +790,222 @@ workspacesAndContentRouter.patch(
         },
       });
       return res.json({ asset: updated });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+// Delete a Content Bank file:
+// 1. Verifies workspace permission (`content:delete_media`).
+// 2. Blocks deletion if any draft, scheduled job, active post, Content Studio plan, Video Studio project, or workspace logo still needs it (returns actionable links).
+// 3. Deletes the exact stored R2/local object ONLY if no other ContentAsset row shares (storageBackend, storageKey).
+// 4. Performs storage cleanup BEFORE DB deletion so storage failures keep the operation safely retriable and stale/missing files delete cleanly.
+workspacesAndContentRouter.delete(
+  '/workspaces/:workspaceId/assets/:assetId',
+  requireAuth,
+  requireCsrf,
+  requireWorkspaceCapability('content:delete_media'),
+  async (req, res, next) => {
+    try {
+      const { workspaceId, assetId } = req.params;
+      const asset = await prisma.contentAsset.findFirst({
+        where: { id: assetId, workspaceId },
+      });
+      if (!asset) {
+        return res.status(404).json({ error: 'Media asset not found in this workspace.' });
+      }
+
+      const [workspace, variants, studioEntries, videoProjects] = await Promise.all([
+        prisma.clientWorkspace.findUnique({
+          where: { id: workspaceId },
+          select: { id: true, name: true, logoAssetId: true },
+        }),
+        prisma.channelVariant.findMany({
+          where: {
+            workspaceId,
+            assetIds: { has: asset.id },
+          },
+          include: {
+            campaign: { select: { title: true } },
+            account: { select: { displayName: true } },
+            publishJobs: {
+              where: { status: { in: ['QUEUED', 'CLAIMED', 'RETRY_SCHEDULED'] } },
+              select: { id: true, status: true, scheduledFor: true },
+            },
+          },
+        }),
+        prisma.monthlyPlanEntry.findMany({
+          where: {
+            workspaceId,
+            status: { notIn: ['REMOVED', 'SENT_TO_CALENDAR'] },
+          },
+          select: {
+            id: true,
+            topic: true,
+            dayNumber: true,
+            platformId: true,
+            status: true,
+            renderedAssetId: true,
+            graphicSpec: true,
+          },
+        }),
+        prisma.videoStudioProject.findMany({
+          where: { workspaceId },
+          include: {
+            renderJobs: {
+              where: { status: { in: ['QUEUED', 'CLAIMED', 'RENDERING'] } },
+              select: { id: true, status: true },
+            },
+          },
+        }),
+      ]);
+
+      const references: Array<{
+        kind: 'variant' | 'studio_entry' | 'video_project' | 'workspace_logo';
+        id: string;
+        title: string;
+        status: string;
+        platformId?: string;
+        accountName?: string;
+        navTab: 'calendar' | 'studio' | 'content';
+      }> = [];
+
+      // 1. Drafts, pending approvals, manual handoffs, failed posts, and scheduled posts/jobs
+      for (const v of variants) {
+        const hasActiveJob = v.publishJobs.length > 0;
+        const stillNeedsMedia =
+          hasActiveJob ||
+          (v.status !== 'ARCHIVED' &&
+            v.status !== 'PUBLISHED_AUTO' &&
+            v.status !== 'PUBLISHED_MANUAL');
+        if (stillNeedsMedia) {
+          references.push({
+            kind: 'variant',
+            id: v.id,
+            title: v.headline || v.campaign?.title || 'Untitled Post',
+            status: hasActiveJob ? 'SCHEDULED' : v.status,
+            platformId: v.platformId,
+            accountName: v.account?.displayName,
+            navTab: 'calendar',
+          });
+        }
+      }
+
+      // 2. Active Content Studio monthly plan entries (rendered graphic, photo layer, or logo layer)
+      for (const entry of studioEntries) {
+        const spec = entry.graphicSpec as
+          | { photoLayer?: { assetId?: string | null }; logoLayer?: { assetId?: string | null } }
+          | null;
+        const usesAsset =
+          entry.renderedAssetId === asset.id ||
+          spec?.photoLayer?.assetId === asset.id ||
+          spec?.logoLayer?.assetId === asset.id;
+        if (usesAsset) {
+          references.push({
+            kind: 'studio_entry',
+            id: entry.id,
+            title: `Day ${entry.dayNumber}: ${entry.topic}`,
+            status: entry.status,
+            platformId: entry.platformId,
+            navTab: 'studio',
+          });
+        }
+      }
+
+      // 3. Video Studio projects (timeline clips, closing card, logo, music, latest render, or active render job)
+      for (const proj of videoProjects) {
+        const edl = proj.editDecisionList as
+          | {
+              clips?: Array<{ assetId?: string }>;
+              logoOverlay?: { assetId?: string | null };
+              closingCard?: { customCardAssetId?: string | null };
+              audio?: { musicAssetId?: string | null };
+            }
+          | null;
+        const edlRefs = [
+          ...(edl?.clips || []).map((c) => c.assetId || ''),
+          edl?.logoOverlay?.assetId || '',
+          edl?.closingCard?.customCardAssetId || '',
+          edl?.audio?.musicAssetId || '',
+        ];
+        if (proj.latestRenderAssetId === asset.id || edlRefs.includes(asset.id)) {
+          references.push({
+            kind: 'video_project',
+            id: proj.id,
+            title: proj.title,
+            status: proj.renderJobs.length > 0 ? 'RENDERING' : proj.status,
+            platformId: proj.platformId,
+            navTab: 'studio',
+          });
+        }
+      }
+
+      // 4. Workspace Brand Profile Logo
+      if (workspace?.logoAssetId === asset.id) {
+        references.push({
+          kind: 'workspace_logo',
+          id: workspace.id,
+          title: `${workspace.name} Brand Profile Logo`,
+          status: 'ACTIVE_BRAND_LOGO',
+          navTab: 'content',
+        });
+      }
+
+      if (references.length > 0) {
+        return res.status(409).json({
+          error: `Cannot delete "${asset.title}" because it is still used by ${references.length} item${
+            references.length === 1 ? '' : 's'
+          }. Replace or detach the file from the affected post(s) first.`,
+          code: 'ASSET_IN_USE',
+          references,
+        });
+      }
+
+      // Check whether any other ContentAsset entry shares the exact same stored object
+      const sharedCount = await prisma.contentAsset.count({
+        where: {
+          id: { not: asset.id },
+          storageBackend: asset.storageBackend,
+          storageKey: asset.storageKey,
+        },
+      });
+
+      let storageDeleted = false;
+      let alreadyMissing = false;
+      const sharedObjectPreserved = sharedCount > 0;
+
+      if (!sharedObjectPreserved) {
+        try {
+          const delResult = await deleteMediaObject({
+            storageBackend: asset.storageBackend,
+            storageKey: asset.storageKey,
+          });
+          storageDeleted = delResult.deleted;
+          alreadyMissing = delResult.alreadyMissing;
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : 'Storage cleanup failed.';
+          return res.status(502).json({
+            error: `Could not delete stored file from ${asset.storageBackend} storage (${detail}). The Content Bank entry was kept so you can safely retry deletion.`,
+            code: 'STORAGE_DELETE_FAILED',
+            retriable: true,
+          });
+        }
+      }
+
+      await prisma.contentAsset.delete({
+        where: { id: asset.id },
+      });
+
+      return res.json({
+        deleted: true,
+        assetId: asset.id,
+        storageBackend: asset.storageBackend,
+        storageKey: asset.storageKey,
+        storageDeleted,
+        alreadyMissing,
+        sharedObjectPreserved,
+      });
     } catch (err) {
       return next(err);
     }

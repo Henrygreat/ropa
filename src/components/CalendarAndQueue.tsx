@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -39,6 +39,8 @@ import {
 
 interface CalendarAndQueueProps {
   snapshot: WorkspaceSnapshot;
+  initialSelectedVariantId?: string | null;
+  onClearInitialVariant?: () => void;
   onRefreshSnapshot: () => Promise<void>;
   onNotify: (msg: string) => void;
 }
@@ -214,6 +216,8 @@ function localDateKey(d: Date): string {
 
 export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
   snapshot,
+  initialSelectedVariantId,
+  onClearInitialVariant,
   onRefreshSnapshot,
   onNotify,
 }) => {
@@ -232,7 +236,20 @@ export const CalendarAndQueue: React.FC<CalendarAndQueueProps> = ({
   const [statusFilter, setStatusFilter] = useState('active');
 
   // Clicked calendar entry detail inspector
-  const [selectedVariantId, setSelectedVariantId] = useState<string | null>(null);
+  const [selectedVariantId, setSelectedVariantId] = useState<string | null>(
+    initialSelectedVariantId || null
+  );
+
+  useEffect(() => {
+    if (!initialSelectedVariantId) return;
+    setSelectedVariantId(initialSelectedVariantId);
+    const match = variants.find((v) => v.id === initialSelectedVariantId);
+    if (match) {
+      const dt = new Date(getEffectiveCalendarIso(match));
+      if (!Number.isNaN(dt.getTime())) setAnchorDate(dt);
+    }
+    onClearInitialVariant?.();
+  }, [initialSelectedVariantId, variants, onClearInitialVariant]);
 
   // Full In-Place Edit Draft Modal
   const [editingVariant, setEditingVariant] = useState<ApiVariant | null>(null);

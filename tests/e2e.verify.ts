@@ -3125,11 +3125,17 @@ async function main() {
               );
             }
             if (u.includes('/1009988776655_998877665544?fields=')) {
-              return mockJson({
-                id: '1009988776655_998877665544',
-                reactions: { summary: { total_count: 0 } },
-                comments: { summary: { total_count: 0 } },
-              });
+              // Exact Meta Graph API error when querying comments.summary(true) without pages_read_user_content
+              return new Response(
+                JSON.stringify({
+                  error: {
+                    code: 10,
+                    message:
+                      "(#10) This endpoint requires the 'pages_read_user_content' permission or the 'Page Public Content Access' feature.",
+                  },
+                }),
+                { status: 403, headers: { 'Content-Type': 'application/json' } }
+              );
             }
             if (u.includes('/1009988776655_998877665544/insights')) {
               return new Response(
@@ -3168,6 +3174,7 @@ async function main() {
           assert.ok(igPermIssue?.missingPermissions.includes('instagram_manage_insights'));
           assert.equal(igPermIssue?.needsReconnect, true);
           assert.ok(fbPermIssue?.missingPermissions.includes('read_insights'));
+          assert.ok(fbPermIssue?.missingPermissions.includes('pages_read_user_content'));
           assert.equal(fbPermIssue?.needsReconnect, true);
 
           // Failed sync must keep unavailable metrics as dash ("—"), never 0!
@@ -3175,7 +3182,138 @@ async function main() {
           assert.equal(formatMetricValue(deniedComputed.totalReach), '—');
           assert.equal(formatMetricValue(deniedComputed.totalEngagement), '—');
 
-          // 15C. Reconnect grants permissions -> Live sync succeeds with modern non-deprecated Meta metrics!
+          // 15C. Verify Facebook Connect/Reconnect requests `pages_read_user_content` + `auth_type=rerequest`,
+          // and verifies via `/debug_token` that the new Page token grants `pages_read_user_content` for the selected Page!
+          const prevMetaId = process.env.META_APP_ID;
+          const prevMetaSecret = process.env.META_APP_SECRET;
+          process.env.META_APP_ID = 'test-meta-app-id';
+          process.env.META_APP_SECRET = 'test-meta-app-secret';
+          try {
+            const fbReconnectStart = await reqJson(
+              redeployedUrl,
+              adminJar,
+              'POST',
+              `/api/workspaces/${analyticsWsId}/oauth/facebook/start`
+            );
+            assert.equal(fbReconnectStart.status, 200);
+            const fbAuthParsed = new URL(fbReconnectStart.json.authorizeUrl);
+            const requestedFbScopes = (fbAuthParsed.searchParams.get('scope') || '').split(',');
+            assert.ok(
+              requestedFbScopes.includes('pages_read_user_content'),
+              `Facebook OAuth start must request pages_read_user_content, got ${requestedFbScopes}`
+            );
+            assert.ok(requestedFbScopes.includes('pages_read_engagement'));
+            assert.ok(requestedFbScopes.includes('read_insights'));
+            assert.equal(fbAuthParsed.searchParams.get('auth_type'), 'rerequest');
+
+            const fbReconnectState = fbAuthParsed.searchParams.get('state')!;
+            setOAuthFetchForTests(async (input) => {
+              const u = String(input);
+              if (u.includes('/oauth/access_token')) {
+                return mockJson({ access_token: 'fb-reconnected-user-token', expires_in: 5184000 });
+              }
+              if (u.includes('/me/permissions')) {
+                return mockJson({
+                  data: [
+                    { permission: 'pages_show_list', status: 'granted' },
+                    { permission: 'pages_read_engagement', status: 'granted' },
+                    { permission: 'pages_read_user_content', status: 'granted' },
+                    { permission: 'pages_manage_posts', status: 'granted' },
+                    { permission: 'read_insights', status: 'granted' },
+                  ],
+                });
+              }
+              if (u.includes('/me/accounts')) {
+                return mockJson({
+                  data: [
+                    {
+                      id: '1009988776655',
+                      name: 'LoveWorld Telford Facebook',
+                      username: 'loveworldtelford',
+                      access_token: 'fb-reconnected-page-token-lw',
+                    },
+                    {
+                      id: '999000111222',
+                      name: 'Unselected Other Page',
+                      username: 'otherpage',
+                      access_token: 'fb-reconnected-page-token-other',
+                    },
+                  ],
+                });
+              }
+              if (u.includes('/debug_token')) {
+                const dbgUrl = new URL(u);
+                const tok = dbgUrl.searchParams.get('input_token');
+                const isLw = tok === 'fb-reconnected-page-token-lw';
+                return mockJson({
+                  data: {
+                    is_valid: true,
+                    type: 'PAGE',
+                    profile_id: isLw ? '1009988776655' : '999000111222',
+                    scopes: [
+                      'pages_show_list',
+                      'pages_read_engagement',
+                      'pages_read_user_content',
+                      'pages_manage_posts',
+                      'read_insights',
+                    ],
+                    granular_scopes: [
+                      // Only LoveWorld Telford Page (1009988776655) was granted pages_read_user_content!
+                      { scope: 'pages_read_user_content', target_ids: ['1009988776655'] },
+                      { scope: 'read_insights', target_ids: ['1009988776655'] },
+                      { scope: 'pages_read_engagement', target_ids: ['1009988776655', '999000111222'] },
+                    ],
+                  },
+                });
+              }
+              throw new Error(`Unexpected Facebook reconnect URL: ${u}`);
+            });
+
+            const fbCbRes = await fetch(
+              `${redeployedUrl}/api/oauth/facebook/callback?code=fb-reconn-1&state=${encodeURIComponent(
+                fbReconnectState
+              )}`,
+              { redirect: 'manual', headers: { Cookie: adminJar.header() } }
+            );
+            assert.equal(fbCbRes.status, 302);
+            const fbSelToken = new URL(fbCbRes.headers.get('location') || '', redeployedUrl).searchParams.get(
+              'oauthSelection'
+            )!;
+
+            const fbPending = await reqJson(redeployedUrl, adminJar, 'GET', `/api/oauth/pending/${fbSelToken}`);
+            assert.equal(fbPending.status, 200);
+            const lwCand = fbPending.json.candidates.find((c: any) => c.externalAccountId === '1009988776655');
+            const otherCand = fbPending.json.candidates.find((c: any) => c.externalAccountId === '999000111222');
+            assert.ok(
+              lwCand.grantedScopes.includes('pages_read_user_content'),
+              'Selected LoveWorld Telford Page must have verified pages_read_user_content scope'
+            );
+            assert.ok(
+              !otherCand.grantedScopes.includes('pages_read_user_content'),
+              'Other Page excluded by granular_scopes target_ids must NOT claim pages_read_user_content'
+            );
+
+            // Confirm LoveWorld Telford Page -> updates existing ConnectedAccount in place with verified scopes!
+            const fbConfirm = await reqJson(
+              redeployedUrl,
+              adminJar,
+              'POST',
+              `/api/oauth/pending/${fbSelToken}/confirm`,
+              { externalAccountId: '1009988776655' }
+            );
+            assert.equal(fbConfirm.status, 201);
+            assert.equal(fbConfirm.json.account.id, analyticsFbAcc.id);
+            assert.ok(fbConfirm.json.account.grantedScopes.includes('pages_read_user_content'));
+            assert.equal(fbConfirm.json.account.insightsEligibility.eligibleForInsights, true);
+            assert.deepEqual(fbConfirm.json.account.insightsEligibility.missingPermissions, []);
+          } finally {
+            setOAuthFetchForTests(null);
+            if (prevMetaId === undefined) delete process.env.META_APP_ID;
+            else process.env.META_APP_ID = prevMetaId;
+            if (prevMetaSecret === undefined) delete process.env.META_APP_SECRET;
+            else process.env.META_APP_SECRET = prevMetaSecret;
+          }
+
           await prisma.connectedAccount.update({
             where: { id: analyticsIgAcc.id },
             data: {
@@ -3184,17 +3322,6 @@ async function main() {
                 'pages_show_list',
                 'instagram_content_publish',
                 'instagram_manage_insights',
-              ],
-            },
-          });
-          await prisma.connectedAccount.update({
-            where: { id: analyticsFbAcc.id },
-            data: {
-              grantedScopes: [
-                'pages_show_list',
-                'pages_read_engagement',
-                'pages_manage_posts',
-                'read_insights',
               ],
             },
           });

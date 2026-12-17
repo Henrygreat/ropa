@@ -154,6 +154,18 @@ export const OAuthConfirmModal: React.FC<OAuthConfirmModalProps> = ({
                       {cand.linkedContext && (
                         <p className="text-[11px] text-zinc-400">{cand.linkedContext}</p>
                       )}
+                      {cand.grantedScopes && cand.grantedScopes.length > 0 && (
+                        <div className="flex flex-wrap gap-1 pt-1">
+                          {cand.grantedScopes.map((s) => (
+                            <span
+                              key={s}
+                              className="px-1.5 py-0.5 rounded bg-[#101014] border border-[#262632] text-[10px] font-mono text-zinc-300"
+                            >
+                              {s}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                       {cand.blockerReason && (
                         <p className="text-[11px] text-[#FF8968] flex items-center gap-1 pt-1">
                           <AlertTriangle className="w-3 h-3 shrink-0" />

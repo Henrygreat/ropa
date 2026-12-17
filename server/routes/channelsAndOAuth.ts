@@ -519,6 +519,7 @@ channelsAndOAuthRouter.post(
         account: {
           ...saved,
           eligibility: evaluatePublishEligibility(saved),
+          insightsEligibility: evaluateInsightsEligibility(saved),
         },
       });
     } catch (err) {

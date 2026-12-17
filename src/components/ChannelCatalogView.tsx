@@ -266,7 +266,12 @@ export const ChannelCatalogView: React.FC<ChannelCatalogViewProps> = ({
                   <div className="rounded-xl bg-[#16161C] border border-[#24242F] p-3 space-y-2 text-[11px]">
                     <p className="text-zinc-300 leading-snug">{ch.accountRequirementNote}</p>
                     <div className="flex flex-wrap gap-1">
-                      {ch.requiredPublishScopes.map((s) => (
+                      {Array.from(
+                        new Set([
+                          ...ch.requiredPublishScopes,
+                          ...(ch.requiredInsightsScopes || []),
+                        ])
+                      ).map((s) => (
                         <span
                           key={s}
                           className="px-1.5 py-0.5 rounded bg-[#101014] border border-[#262632] text-[10px] font-mono text-zinc-400"
@@ -326,7 +331,33 @@ export const ChannelCatalogView: React.FC<ChannelCatalogViewProps> = ({
                             </p>
                           )}
 
-                          <div className="flex items-center justify-between gap-2 pt-1">
+                          {acc.connectionState === 'CONNECTED' &&
+                            acc.insightsEligibility?.supported && (
+                              <div
+                                className={`rounded-lg px-2.5 py-1.5 text-[10px] border space-y-1 ${
+                                  acc.insightsEligibility.eligibleForInsights
+                                    ? 'bg-[#4ADE80]/10 border-[#4ADE80]/25 text-[#86EFAC]'
+                                    : 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                                }`}
+                              >
+                                <p className="font-bold">
+                                  {acc.insightsEligibility.eligibleForInsights
+                                    ? 'Analytics Insights: Ready'
+                                    : `Analytics Missing: ${
+                                        acc.insightsEligibility.missingPermissions.join(', ') ||
+                                        'Reconnect needed'
+                                      }`}
+                                </p>
+                                {!acc.insightsEligibility.eligibleForInsights &&
+                                  acc.insightsEligibility.reason && (
+                                    <p className="text-[10px] text-zinc-300 leading-snug">
+                                      {acc.insightsEligibility.reason}
+                                    </p>
+                                  )}
+                              </div>
+                            )}
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                             {canToggleAuto && acc.connectionState === 'CONNECTED' && (
                               <button
                                 type="button"
@@ -346,6 +377,21 @@ export const ChannelCatalogView: React.FC<ChannelCatalogViewProps> = ({
                                   : 'Enable Auto-Publish'}
                               </button>
                             )}
+                            {canConnectOAuth &&
+                              ch.supportsOAuthFlow &&
+                              ch.configured &&
+                              acc.connectionState === 'CONNECTED' &&
+                              acc.insightsEligibility?.needsReconnect && (
+                                <button
+                                  type="button"
+                                  disabled={busyId === ch.platformId}
+                                  onClick={() => handleStartOAuth(ch)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-extrabold bg-rose-500 hover:bg-rose-400 text-white"
+                                >
+                                  <Link2 className="w-3 h-3" />
+                                  Reconnect
+                                </button>
+                              )}
                             {canConnectOAuth && (
                               <button
                                 type="button"
@@ -381,7 +427,11 @@ export const ChannelCatalogView: React.FC<ChannelCatalogViewProps> = ({
                       className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-[#EE4216] hover:bg-[#FF5226] disabled:bg-[#1E1E27] disabled:text-zinc-500 text-white text-[11px] font-extrabold transition-colors"
                     >
                       <Link2 className="w-3.5 h-3.5" />
-                      {ch.configured ? 'Connect Account' : 'OAuth Credentials Pending'}
+                      {!ch.configured
+                        ? 'OAuth Credentials Pending'
+                        : ch.accounts.some((a) => a.connectionState === 'CONNECTED')
+                        ? 'Reconnect / Add Account'
+                        : 'Connect Account'}
                     </button>
                   )}
 

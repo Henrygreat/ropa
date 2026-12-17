@@ -85,10 +85,10 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     defaultCallbackPath: '/api/oauth/facebook/callback',
     requiredReadScopes: ['pages_show_list', 'pages_read_engagement'],
     requiredPublishScopes: ['pages_manage_posts'],
-    requiredInsightsScopes: ['read_insights', 'pages_read_engagement'],
+    requiredInsightsScopes: ['read_insights', 'pages_read_engagement', 'pages_read_user_content'],
     officialDocsUrl: 'https://developers.facebook.com/docs/pages-api/posts',
     accountRequirementNote:
-      'Requires a Facebook Page where the authorizing user holds publishing permissions and Meta App Review for pages_manage_posts.',
+      'Requires a Facebook Page where the authorizing user holds publishing permissions, pages_manage_posts for publishing, and pages_read_engagement, pages_read_user_content, and read_insights for post analytics.',
   },
   TIKTOK: {
     platformId: 'TIKTOK',
@@ -360,6 +360,8 @@ export function buildProviderAuthorizeUrl(
         state,
         response_type: 'code',
         scope: scopes.join(','),
+        // Ensure reconnects always re-prompt for newly added or previously declined permissions
+        auth_type: 'rerequest',
       });
       return `https://www.facebook.com/v21.0/dialog/oauth?${params.toString()}`;
     }
@@ -411,6 +413,122 @@ function getProviderFetch(): typeof fetch {
     return testFetchOverride;
   }
   return fetch;
+}
+
+export interface MetaPageTokenVerification {
+  checked: boolean;
+  isValid: boolean | null;
+  tokenType: string | null;
+  profileId: string | null;
+  verifiedScopesForPage: string[];
+  excludedByGranularTarget: string[];
+}
+
+/**
+ * Verifies a Meta Page Access Token via `/v21.0/debug_token` and checks `scopes` plus
+ * `granular_scopes[].target_ids` specifically for `targetPageId`.
+ * Ensures a scope (such as `pages_read_user_content`) is counted ONLY if granted for the selected Page.
+ */
+export async function inspectMetaTokenForPage(params: {
+  token: string;
+  targetPageId: string;
+  fallbackScopes: string[];
+  clientId?: string;
+  clientSecret?: string;
+  httpFetch?: typeof fetch;
+}): Promise<MetaPageTokenVerification> {
+  const clientId = params.clientId ?? process.env.META_APP_ID?.trim() ?? '';
+  const clientSecret = params.clientSecret ?? process.env.META_APP_SECRET?.trim() ?? '';
+  const httpFetch = params.httpFetch ?? getProviderFetch();
+
+  if (!clientId || !clientSecret || !params.token) {
+    return {
+      checked: false,
+      isValid: null,
+      tokenType: null,
+      profileId: null,
+      verifiedScopesForPage: params.fallbackScopes,
+      excludedByGranularTarget: [],
+    };
+  }
+
+  try {
+    const debugUrl = new URL('https://graph.facebook.com/v21.0/debug_token');
+    debugUrl.searchParams.set('input_token', params.token);
+    debugUrl.searchParams.set('access_token', `${clientId}|${clientSecret}`);
+
+    const res = await httpFetch(debugUrl.toString());
+    if (!res.ok) {
+      return {
+        checked: false,
+        isValid: null,
+        tokenType: null,
+        profileId: null,
+        verifiedScopesForPage: params.fallbackScopes,
+        excludedByGranularTarget: [],
+      };
+    }
+
+    const json = (await res.json()) as {
+      data?: {
+        is_valid?: boolean;
+        type?: string;
+        profile_id?: string;
+        scopes?: string[];
+        granular_scopes?: Array<{ scope?: string; target_ids?: string[] }>;
+      };
+    };
+    const d = json.data;
+    if (!d) {
+      return {
+        checked: false,
+        isValid: null,
+        tokenType: null,
+        profileId: null,
+        verifiedScopesForPage: params.fallbackScopes,
+        excludedByGranularTarget: [],
+      };
+    }
+
+    const rawScopes = Array.isArray(d.scopes) ? d.scopes.filter((s) => typeof s === 'string') : [];
+    const granular = Array.isArray(d.granular_scopes) ? d.granular_scopes : [];
+
+    // Start from token's verified scopes; enforce granular_scopes target_ids restriction per Page ID
+    const scopeSet = new Set<string>(rawScopes);
+    const excludedByGranularTarget: string[] = [];
+
+    for (const g of granular) {
+      if (!g?.scope) continue;
+      const targets = Array.isArray(g.target_ids) ? g.target_ids.map(String) : [];
+      if (targets.length === 0) {
+        // Omitted/empty target_ids means granted across all user-selected Pages
+        scopeSet.add(g.scope);
+      } else if (targets.includes(String(params.targetPageId))) {
+        scopeSet.add(g.scope);
+      } else {
+        scopeSet.delete(g.scope);
+        excludedByGranularTarget.push(g.scope);
+      }
+    }
+
+    return {
+      checked: true,
+      isValid: typeof d.is_valid === 'boolean' ? d.is_valid : null,
+      tokenType: typeof d.type === 'string' ? d.type : null,
+      profileId: d.profile_id ? String(d.profile_id) : null,
+      verifiedScopesForPage: Array.from(scopeSet),
+      excludedByGranularTarget,
+    };
+  } catch {
+    return {
+      checked: false,
+      isValid: null,
+      tokenType: null,
+      profileId: null,
+      verifiedScopesForPage: params.fallbackScopes,
+      excludedByGranularTarget: [],
+    };
+  }
 }
 
 /**
@@ -634,22 +752,53 @@ export async function discoverProviderDestinations(
           'Connected Meta user has no accessible Facebook Pages. Grant pages_show_list and select at least one Page.'
         );
       }
-      const missingPublish = cfg.requiredPublishScopes.filter((s) => !grantedScopes.includes(s));
       // Return EVERY eligible Facebook Page — NEVER auto-pick pages[0]!
-      return pages.map((page) => ({
-        externalAccountId: page.id,
-        displayName: page.name,
-        handle: page.username ? `@${page.username}` : `fb.com/${page.id}`,
-        accountType: 'Facebook Page',
-        linkedContext: `Page ID ${page.id}`,
-        accessToken: page.access_token || userAccessToken,
-        expiresAtIso,
-        grantedScopes,
-        blockerReason: missingPublish.length
-          ? `Missing Meta permission(s): ${missingPublish.join(', ')}`
-          : null,
-        providerMetadata: { pageId: page.id, totalDiscoveredPages: pages.length },
-      }));
+      // Verify each Page Access Token's actual scopes & granular_scopes target_ids for that Page via /debug_token.
+      const verifiedPages: VerifiedProviderDestination[] = [];
+      for (const page of pages) {
+        const pageToken = page.access_token || userAccessToken;
+        const tokenCheck = await inspectMetaTokenForPage({
+          token: pageToken,
+          targetPageId: page.id,
+          fallbackScopes: grantedScopes,
+          clientId,
+          clientSecret,
+          httpFetch,
+        });
+        const effectiveScopes = tokenCheck.checked
+          ? tokenCheck.verifiedScopesForPage
+          : grantedScopes;
+        const missingPublish = cfg.requiredPublishScopes.filter(
+          (s) => !effectiveScopes.includes(s)
+        );
+        const missingInsights = cfg.requiredInsightsScopes.filter(
+          (s) => !effectiveScopes.includes(s)
+        );
+        verifiedPages.push({
+          externalAccountId: page.id,
+          displayName: page.name,
+          handle: page.username ? `@${page.username}` : `fb.com/${page.id}`,
+          accountType: 'Facebook Page',
+          linkedContext: `Page ID ${page.id}`,
+          accessToken: pageToken,
+          expiresAtIso,
+          grantedScopes: effectiveScopes,
+          blockerReason: missingPublish.length
+            ? `Missing Meta permission(s): ${missingPublish.join(', ')}`
+            : null,
+          providerMetadata: {
+            pageId: page.id,
+            totalDiscoveredPages: pages.length,
+            pageTokenVerified: tokenCheck.checked,
+            pageTokenIsValid: tokenCheck.isValid,
+            pageTokenType: tokenCheck.tokenType,
+            pageTokenProfileId: tokenCheck.profileId,
+            excludedByGranularTarget: tokenCheck.excludedByGranularTarget,
+            missingInsightsScopes: missingInsights,
+          },
+        });
+      }
+      return verifiedPages;
     }
 
     // Instagram Professional accounts: return EVERY linked IG Professional account — NEVER auto-pick the first!

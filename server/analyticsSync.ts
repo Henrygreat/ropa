@@ -46,11 +46,16 @@ export const PROVIDER_POST_METRIC_DOCS = {
     docsUrl: 'https://developers.facebook.com/docs/instagram-platform/reference/instagram-media/insights',
   },
   FACEBOOK: {
-    requiredPermissions: ['pages_read_engagement', 'read_insights'],
+    requiredPermissions: ['pages_read_engagement', 'pages_read_user_content', 'read_insights'],
     byPostType: {
       FB_FEED: ['post_media_view', 'post_total_media_view_unique', 'reactions', 'comments', 'shares'],
       FB_PHOTO: ['post_media_view', 'post_total_media_view_unique', 'reactions', 'comments', 'shares'],
       FB_VIDEO: ['post_media_view', 'post_total_media_view_unique', 'reactions', 'comments', 'shares'],
+    },
+    endpointScopes: {
+      postObjectEngagement: 'GET /{post-id}?fields=shares,reactions.summary(true).limit(0) requires pages_read_engagement',
+      postObjectComments: 'GET /{post-id}?fields=comments.summary(true).limit(0) requires pages_read_user_content',
+      postInsights: 'GET /{post-id}/insights?metric=post_media_view,post_total_media_view_unique requires read_insights + pages_read_engagement',
     },
     unavailableMetrics: ['clicks'],
     docsUrl: 'https://developers.facebook.com/docs/graph-api/reference/v21.0/insights',
@@ -182,10 +187,22 @@ function parseMetaPermissionError(params: {
           detectedPerms.add('instagram_basic');
         }
       } else {
-        if (params.endpointKind === 'insights') detectedPerms.add('read_insights');
-        if (!params.grantedScopes.includes('read_insights')) detectedPerms.add('read_insights');
-        if (!params.grantedScopes.includes('pages_read_engagement')) {
-          detectedPerms.add('pages_read_engagement');
+        if (params.endpointKind === 'insights') {
+          if (!params.grantedScopes.includes('read_insights')) detectedPerms.add('read_insights');
+          if (!params.grantedScopes.includes('pages_read_engagement')) {
+            detectedPerms.add('pages_read_engagement');
+          }
+          if (detectedPerms.size === 0) detectedPerms.add('read_insights');
+        } else {
+          if (!params.grantedScopes.includes('pages_read_engagement')) {
+            detectedPerms.add('pages_read_engagement');
+          }
+          if (!params.grantedScopes.includes('pages_read_user_content')) {
+            detectedPerms.add('pages_read_user_content');
+          }
+          if (detectedPerms.size === 0) {
+            detectedPerms.add('pages_read_user_content');
+          }
         }
       }
     }
@@ -513,11 +530,13 @@ async function fetchFacebookPostMetrics(params: {
       ? 'FB_PHOTO'
       : 'FB_FEED';
 
-  // Step 1: Read Page Post object engagement counters (requires pages_read_engagement)
+  // Step 1: Read Page Post object engagement counters:
+  // - `shares` and `reactions.summary(true).limit(0)` require `pages_read_engagement`.
+  // - `comments.summary(true).limit(0)` reads user-generated comments and requires `pages_read_user_content`.
   // Avoids deprecated `post_reactions_by_type_total` on /insights.
   const objUrl = `${META_GRAPH_BASE}/${encodeURIComponent(
     externalPostId
-  )}?fields=id,permalink_url,shares,reactions.summary(total_count).limit(0),comments.summary(total_count).limit(0)&access_token=${encodeURIComponent(
+  )}?fields=id,permalink_url,shares,reactions.summary(true).limit(0),comments.summary(true).limit(0)&access_token=${encodeURIComponent(
     accessToken
   )}`;
   const objRes = await fetchMetaJson(httpFetch, objUrl);

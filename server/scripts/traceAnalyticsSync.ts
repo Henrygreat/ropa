@@ -1,11 +1,13 @@
 import 'dotenv/config';
 import { prisma } from '../prisma.js';
+import { decryptSecret } from '../crypto.js';
+import { inspectMetaTokenForPage } from '../oauthProviders.js';
 import { PROVIDER_POST_METRIC_DOCS, syncWorkspaceAnalytics } from '../analyticsSync.js';
 
 async function main() {
   const arg = process.argv[2]?.trim();
 
-  // Locate a specific variantId or the most recent published LoveWorld Telford (or any workspace) FB/IG post
+  // Locate a specific variantId or the most recent published Facebook/Instagram post
   const variant = arg
     ? await prisma.channelVariant.findUnique({
         where: { id: arg },
@@ -14,7 +16,7 @@ async function main() {
     : await prisma.channelVariant.findFirst({
         where: {
           status: { in: ['PUBLISHED_AUTO', 'PUBLISHED_MANUAL'] },
-          platformId: { in: ['INSTAGRAM', 'FACEBOOK'] },
+          platformId: { in: ['FACEBOOK', 'INSTAGRAM'] },
           externalPostId: { not: null },
         },
         include: { workspace: true, account: true },
@@ -37,6 +39,36 @@ async function main() {
     process.exit(1);
   }
 
+  let pageTokenVerification: Record<string, unknown> | null = null;
+  if (
+    variant.platformId === 'FACEBOOK' &&
+    variant.account.encryptedAccessToken &&
+    variant.account.externalAccountId
+  ) {
+    try {
+      const pageToken = decryptSecret(variant.account.encryptedAccessToken);
+      const check = await inspectMetaTokenForPage({
+        token: pageToken,
+        targetPageId: variant.account.externalAccountId,
+        fallbackScopes: variant.account.grantedScopes,
+      });
+      pageTokenVerification = {
+        checked: check.checked,
+        isValid: check.isValid,
+        tokenType: check.tokenType,
+        profileId: check.profileId,
+        selectedPageId: variant.account.externalAccountId,
+        hasPagesReadEngagementForPage: check.verifiedScopesForPage.includes('pages_read_engagement'),
+        hasPagesReadUserContentForPage: check.verifiedScopesForPage.includes('pages_read_user_content'),
+        hasReadInsightsForPage: check.verifiedScopesForPage.includes('read_insights'),
+        verifiedScopesForPage: check.verifiedScopesForPage,
+        excludedByGranularTarget: check.excludedByGranularTarget,
+      };
+    } catch {
+      pageTokenVerification = { checked: false, error: 'Failed to decrypt stored token.' };
+    }
+  }
+
   const syncResult = await syncWorkspaceAnalytics(prisma, variant.workspaceId, {
     variantId: variant.id,
   });
@@ -57,8 +89,10 @@ async function main() {
           publishedAt: variant.publishedAt,
           externalPostId: variant.externalPostId,
           accountDisplayName: variant.account.displayName,
-          grantedScopes: variant.account.grantedScopes,
+          externalAccountId: variant.account.externalAccountId,
+          storedGrantedScopes: variant.account.grantedScopes,
         },
+        pageTokenVerification,
         syncTrace: syncResult.traces[0] || null,
         storedSnapshot: stored,
         providerDocs: PROVIDER_POST_METRIC_DOCS[variant.platformId as 'INSTAGRAM' | 'FACEBOOK'] || null,

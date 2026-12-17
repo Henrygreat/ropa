@@ -357,6 +357,8 @@ export function App() {
               <OverviewDashboard
                 snapshot={snapshot}
                 onNavigate={(t) => setActiveTab(t as NavTab)}
+                onRefreshSnapshot={refreshSnapshot}
+                onNotify={showToast}
               />
             )}
 
@@ -416,7 +418,14 @@ export function App() {
               />
             )}
 
-            {activeTab === 'analytics' && <AnalyticsAndInbox snapshot={snapshot} />}
+            {activeTab === 'analytics' && (
+              <AnalyticsAndInbox
+                snapshot={snapshot}
+                onRefreshSnapshot={refreshSnapshot}
+                onNavigate={(t) => setActiveTab(t as NavTab)}
+                onNotify={showToast}
+              />
+            )}
 
             {activeTab === 'settings' && (
               <TeamAccessView

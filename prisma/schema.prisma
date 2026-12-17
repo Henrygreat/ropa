@@ -199,6 +199,10 @@ model ClientWorkspace {
   encifApprovalMandatory Boolean     @default(true)
   encifApprovalLead      String
   isDemo                 Boolean     @default(false)
+  analyticsSyncStatus    String      @default("AWAITING_FIRST_SYNC")
+  lastAnalyticsSyncAt    DateTime?
+  lastAnalyticsAttemptAt DateTime?
+  lastAnalyticsSyncError String?
   createdAt              DateTime    @default(now())
   updatedAt              DateTime    @updatedAt
 
@@ -211,6 +215,7 @@ model ClientWorkspace {
   publishJobs  PublishJob[]
   comments     VariantComment[]
   interactions InboxInteraction[]
+  enquiries    TrackedEnquiry[]
   oauthStates     OAuthState[]
   oauthPending    OAuthPendingSelection[]
   contentPlans    MonthlyContentPlan[]
@@ -421,6 +426,7 @@ model ChannelVariant {
   metrics     PostMetricSnapshot[]
   publishJobs PublishJob[]
   comments    VariantComment[]
+  enquiries   TrackedEnquiry[]
 
   @@index([workspaceId, status, scheduledFor])
   @@index([campaignId])
@@ -486,19 +492,51 @@ model WorkerHeartbeat {
 }
 
 model PostMetricSnapshot {
-  id               String   @id @default(cuid())
-  variantId        String
-  reach            Int      @default(0)
-  engagement       Int      @default(0)
-  clicks           Int      @default(0)
-  trackedEnquiries Int      @default(0)
-  metricSource     String
-  enquirySource    String
-  syncedAt         DateTime @default(now())
+  id                 String    @id @default(cuid())
+  variantId          String    @unique
+  externalPostId     String?
+  postType           String?
+  views              Int?
+  reach              Int?
+  engagement         Int?
+  likes              Int?
+  commentsCount      Int?
+  shares             Int?
+  saves              Int?
+  clicks             Int?
+  trackedEnquiries   Int?
+  metricSource       String
+  enquirySource      String?
+  availableMetrics   String[]  @default([])
+  syncStatus         String    @default("AWAITING_FIRST_SYNC")
+  lastAttemptedAt    DateTime?
+  syncedAt           DateTime?
+  lastErrorCode      String?
+  lastErrorMessage   String?
+  missingPermissions String[]  @default([])
+  needsReconnect     Boolean   @default(false)
 
   variant ChannelVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
 
   @@index([variantId, syncedAt])
+}
+
+model TrackedEnquiry {
+  id          String   @id @default(cuid())
+  workspaceId String
+  variantId   String?
+  campaignId  String?
+  source      String
+  contactName String?
+  summary     String
+  occurredAt  DateTime @default(now())
+  createdAt   DateTime @default(now())
+
+  workspace ClientWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  variant   ChannelVariant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, occurredAt])
+  @@index([variantId])
 }
 
 model InboxInteraction {

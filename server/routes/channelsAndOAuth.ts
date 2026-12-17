@@ -14,6 +14,7 @@ import { resolveWorkspaceAccess } from '../rbac.js';
 import {
   buildProviderAuthorizeUrl,
   discoverProviderDestinations,
+  evaluateInsightsEligibility,
   evaluatePublishEligibility,
   getProviderCredentialStatus,
   PROVIDER_CATALOG,
@@ -66,6 +67,7 @@ channelsAndOAuthRouter.get(
           .map((a) => ({
             ...a,
             eligibility: evaluatePublishEligibility(a),
+            insightsEligibility: evaluateInsightsEligibility(a),
           }));
 
         return {
@@ -82,6 +84,7 @@ channelsAndOAuthRouter.get(
           blockerReason: credStatus.blockerReason,
           requiredReadScopes: cfg.requiredReadScopes,
           requiredPublishScopes: cfg.requiredPublishScopes,
+          requiredInsightsScopes: cfg.requiredInsightsScopes,
           officialDocsUrl: cfg.officialDocsUrl,
           accountRequirementNote: cfg.accountRequirementNote,
           accounts: channelAccounts,

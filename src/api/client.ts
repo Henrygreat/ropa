@@ -80,6 +80,13 @@ export interface ApiAccount {
     statusLabel: string;
     reasons: string[];
   };
+  insightsEligibility?: {
+    supported: boolean;
+    eligibleForInsights: boolean;
+    missingPermissions: string[];
+    needsReconnect: boolean;
+    reason: string | null;
+  };
 }
 
 export interface ApiChannelStatus {
@@ -96,6 +103,7 @@ export interface ApiChannelStatus {
   blockerReason: string | null;
   requiredReadScopes: string[];
   requiredPublishScopes: string[];
+  requiredInsightsScopes?: string[];
   officialDocsUrl: string;
   accountRequirementNote: string;
   accounts: ApiAccount[];
@@ -245,13 +253,27 @@ export interface ApiVariant {
   };
   metrics: Array<{
     id: string;
-    reach: number;
-    engagement: number;
-    clicks: number;
-    trackedEnquiries: number;
+    externalPostId?: string | null;
+    postType?: string | null;
+    views?: number | null;
+    reach: number | null;
+    engagement: number | null;
+    likes?: number | null;
+    commentsCount?: number | null;
+    shares?: number | null;
+    saves?: number | null;
+    clicks: number | null;
+    trackedEnquiries: number | null;
     metricSource: string;
-    enquirySource: string;
-    syncedAt: string;
+    enquirySource: string | null;
+    availableMetrics?: string[];
+    syncStatus?: 'AWAITING_FIRST_SYNC' | 'SYNCED' | 'FAILED' | string;
+    lastAttemptedAt?: string | null;
+    syncedAt: string | null;
+    lastErrorCode?: string | null;
+    lastErrorMessage?: string | null;
+    missingPermissions?: string[];
+    needsReconnect?: boolean;
   }>;
   comments: ApiVariantComment[];
   publishJobs: ApiPublishJob[];
@@ -290,6 +312,27 @@ export interface ApiInboxInteraction {
   receivedAt: string;
 }
 
+export interface ApiTrackedEnquiry {
+  id: string;
+  workspaceId: string;
+  variantId: string | null;
+  campaignId: string | null;
+  source: string;
+  contactName: string | null;
+  summary: string;
+  occurredAt: string;
+  createdAt: string;
+}
+
+export interface ApiAnalyticsPermissionIssue {
+  accountId: string;
+  accountDisplayName: string;
+  platformId: string;
+  missingPermissions: string[];
+  needsReconnect: boolean;
+  reason: string;
+}
+
 export interface WorkspaceSnapshot {
   workspace: ApiWorkspaceSummary;
   permissions: EffectivePermissions;
@@ -299,6 +342,7 @@ export interface WorkspaceSnapshot {
   variants: ApiVariant[];
   publishJobs: ApiPublishJob[];
   interactions: ApiInboxInteraction[];
+  enquiries: ApiTrackedEnquiry[];
   workerHeartbeats: Array<{
     workerId: string;
     status: string;
@@ -317,7 +361,15 @@ export interface WorkspaceSnapshot {
   };
   reportingStatus: {
     mode: string;
+    syncStatus: 'AWAITING_FIRST_SYNC' | 'SYNCED' | 'FAILED';
+    lastSyncedAt: string | null;
+    lastAttemptedAt: string | null;
+    lastError: string | null;
     liveMetricsSyncedCount: number;
+    failedMetricsCount: number;
+    eligiblePublishedCount: number;
+    enquiryCount: number;
+    permissionIssues: ApiAnalyticsPermissionIssue[];
     note: string;
   };
   inboxStatus: {

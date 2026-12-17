@@ -10,7 +10,12 @@ import {
   requireWorkspaceCapability,
 } from '../auth.js';
 import { resolveWorkspaceAccess } from '../rbac.js';
-import { evaluatePublishEligibility, PROVIDER_CATALOG } from '../oauthProviders.js';
+import {
+  evaluateInsightsEligibility,
+  evaluatePublishEligibility,
+  PROVIDER_CATALOG,
+} from '../oauthProviders.js';
+import { PROVIDER_POST_METRIC_DOCS, syncWorkspaceAnalytics } from '../analyticsSync.js';
 import { convertBufferToJpeg, verifySignedMediaParams } from '../mediaSigning.js';
 import {
   deleteMediaObject,
@@ -270,6 +275,7 @@ workspacesAndContentRouter.get(
         variants,
         publishJobs,
         interactions,
+        enquiries,
         workerHeartbeats,
       ] = await Promise.all([
         prisma.clientWorkspace.findUnique({ where: { id: workspaceId } }),
@@ -312,7 +318,7 @@ workspacesAndContentRouter.get(
         prisma.channelVariant.findMany({
           where: { workspaceId },
           include: {
-            metrics: { orderBy: { syncedAt: 'desc' }, take: 1 },
+            metrics: { orderBy: { lastAttemptedAt: 'desc' }, take: 1 },
             comments: {
               orderBy: { createdAt: 'asc' },
               include: {
@@ -335,6 +341,11 @@ workspacesAndContentRouter.get(
           where: { workspaceId },
           orderBy: { receivedAt: 'desc' },
         }),
+        prisma.trackedEnquiry.findMany({
+          where: { workspaceId },
+          orderBy: { occurredAt: 'desc' },
+          take: 200,
+        }),
         prisma.workerHeartbeat.findMany({
           orderBy: { lastPollAt: 'desc' },
           take: 3,
@@ -348,6 +359,7 @@ workspacesAndContentRouter.get(
       const accountsWithEligibility = accounts.map((acc) => ({
         ...acc,
         eligibility: evaluatePublishEligibility(acc),
+        insightsEligibility: evaluateInsightsEligibility(acc),
       }));
 
       const latestWorker = workerHeartbeats[0] || null;
@@ -472,6 +484,75 @@ workspacesAndContentRouter.get(
         };
       });
 
+      const syncedVariants = variants.filter((v) => v.metrics[0]?.syncStatus === 'SYNCED');
+      const failedMetricVariants = variants.filter((v) => v.metrics[0]?.syncStatus === 'FAILED');
+      const eligiblePublishedVariants = variants.filter(
+        (v) =>
+          (v.status === 'PUBLISHED_AUTO' || v.status === 'PUBLISHED_MANUAL') &&
+          (v.platformId === 'INSTAGRAM' || v.platformId === 'FACEBOOK') &&
+          Boolean(v.externalPostId)
+      );
+
+      const permissionIssueMap = new Map<
+        string,
+        {
+          accountId: string;
+          accountDisplayName: string;
+          platformId: PlatformId;
+          missingPermissions: string[];
+          needsReconnect: boolean;
+          reason: string;
+        }
+      >();
+      for (const v of failedMetricVariants) {
+        const m = v.metrics[0];
+        const acc = accountsWithEligibility.find((a) => a.id === v.accountId);
+        if (m && (m.missingPermissions.length > 0 || m.needsReconnect)) {
+          permissionIssueMap.set(v.accountId, {
+            accountId: v.accountId,
+            accountDisplayName: acc?.displayName || v.platformId,
+            platformId: v.platformId,
+            missingPermissions: m.missingPermissions,
+            needsReconnect: m.needsReconnect,
+            reason: m.lastErrorMessage || 'Provider denied insights access.',
+          });
+        }
+      }
+      for (const acc of accountsWithEligibility) {
+        if (
+          !permissionIssueMap.has(acc.id) &&
+          acc.connectionState === 'CONNECTED' &&
+          acc.insightsEligibility.supported &&
+          !acc.insightsEligibility.eligibleForInsights &&
+          eligiblePublishedVariants.some((v) => v.accountId === acc.id)
+        ) {
+          permissionIssueMap.set(acc.id, {
+            accountId: acc.id,
+            accountDisplayName: acc.displayName,
+            platformId: acc.platformId,
+            missingPermissions: acc.insightsEligibility.missingPermissions,
+            needsReconnect: acc.insightsEligibility.needsReconnect,
+            reason: acc.insightsEligibility.reason || 'Missing provider insights permissions.',
+          });
+        }
+      }
+
+      const latestSyncedAt =
+        workspace.lastAnalyticsSyncAt ||
+        syncedVariants
+          .map((v) => v.metrics[0]?.syncedAt)
+          .filter((d): d is Date => Boolean(d))
+          .sort((a, b) => b.getTime() - a.getTime())[0] ||
+        null;
+
+      const derivedSyncStatus: 'AWAITING_FIRST_SYNC' | 'SYNCED' | 'FAILED' =
+        workspace.analyticsSyncStatus === 'FAILED' ||
+        (failedMetricVariants.length > 0 && syncedVariants.length === 0)
+          ? 'FAILED'
+          : workspace.analyticsSyncStatus === 'SYNCED' || syncedVariants.length > 0
+          ? 'SYNCED'
+          : 'AWAITING_FIRST_SYNC';
+
       return res.json({
         workspace,
         permissions: req.workspacePerms,
@@ -484,15 +565,33 @@ workspacesAndContentRouter.get(
         variants: variantsWithHealth,
         publishJobs: sanitizedPublishJobs,
         interactions,
+        enquiries,
         workerHeartbeats,
         workerStatus,
         reportingStatus: {
           mode: workspace.isDemo ? 'demo_environment' : 'production_postgresql',
-          liveMetricsSyncedCount: variants.filter((v) => v.metrics.length > 0).length,
+          syncStatus: derivedSyncStatus,
+          lastSyncedAt: latestSyncedAt ? latestSyncedAt.toISOString() : null,
+          lastAttemptedAt: workspace.lastAnalyticsAttemptAt
+            ? workspace.lastAnalyticsAttemptAt.toISOString()
+            : null,
+          lastError: workspace.lastAnalyticsSyncError || failedMetricVariants[0]?.metrics[0]?.lastErrorMessage || null,
+          liveMetricsSyncedCount: syncedVariants.length,
+          failedMetricsCount: failedMetricVariants.length,
+          eligiblePublishedCount: eligiblePublishedVariants.length,
+          enquiryCount: enquiries.length,
+          permissionIssues: Array.from(permissionIssueMap.values()),
+          providerMetricDocs: PROVIDER_POST_METRIC_DOCS,
           note:
-            variants.filter((v) => v.metrics.length > 0).length === 0
-              ? 'No synced provider analytics or manual URL logs yet. Metrics populate only from verified platform syncs or logged live URLs.'
-              : 'All figures are sourced from recorded PostgreSQL snapshots and labeled by origin.',
+            derivedSyncStatus === 'FAILED'
+              ? workspace.lastAnalyticsSyncError ||
+                failedMetricVariants[0]?.metrics[0]?.lastErrorMessage ||
+                'Analytics sync failed. Inspect missing provider permissions below.'
+              : syncedVariants.length === 0
+              ? 'Awaiting first sync. Published Facebook and Instagram posts sync automatically in the background or when an ENCIF admin clicks Sync Now.'
+              : `Synced live metrics for ${syncedVariants.length} published post${
+                  syncedVariants.length === 1 ? '' : 's'
+                } from verified Meta Graph API snapshots.`,
         },
         inboxStatus: {
           liveSyncedCount: interactions.length,
@@ -502,6 +601,88 @@ workspacesAndContentRouter.get(
               : 'Interactions shown are persisted workspace records; direct API replies are enabled only when verified provider scopes exist.',
         },
       });
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+// --- Live Analytics Sync (Admin-triggered "Sync Now") & Tracked Enquiries ---
+
+const syncAnalyticsSchema = z.object({
+  variantId: z.string().min(1).optional(),
+});
+
+workspacesAndContentRouter.post(
+  '/workspaces/:workspaceId/analytics/sync',
+  requireAuth,
+  requireCsrf,
+  requireWorkspaceCapability('workspace:manage_settings'),
+  async (req, res, next) => {
+    try {
+      const parsed = syncAnalyticsSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Invalid analytics sync request.' });
+      }
+      const { workspaceId } = req.params;
+      const result = await syncWorkspaceAnalytics(prisma, workspaceId, {
+        variantId: parsed.data.variantId,
+      });
+      return res.json(result);
+    } catch (err) {
+      return next(err);
+    }
+  }
+);
+
+const createEnquirySchema = z.object({
+  variantId: z.string().min(1).nullable().optional(),
+  campaignId: z.string().min(1).nullable().optional(),
+  source: z.string().min(2).max(80).default('manual_enquiry'),
+  contactName: z.string().max(120).optional(),
+  summary: z.string().min(3).max(500),
+  occurredAt: z.string().optional(),
+});
+
+workspacesAndContentRouter.post(
+  '/workspaces/:workspaceId/enquiries',
+  requireAuth,
+  requireCsrf,
+  requireWorkspaceCapability('content:manage_drafts'),
+  async (req, res, next) => {
+    try {
+      const parsed = createEnquirySchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Provide a valid enquiry source and summary.' });
+      }
+      const { workspaceId } = req.params;
+      let validVariantId: string | null = null;
+      if (parsed.data.variantId) {
+        const owned = await prisma.channelVariant.findFirst({
+          where: { id: parsed.data.variantId, workspaceId },
+          select: { id: true },
+        });
+        if (!owned) {
+          return res.status(404).json({ error: 'Referenced post not found in this workspace.' });
+        }
+        validVariantId = owned.id;
+      }
+
+      const occurredDate = parsed.data.occurredAt ? new Date(parsed.data.occurredAt) : new Date();
+      const safeOccurred = Number.isNaN(occurredDate.getTime()) ? new Date() : occurredDate;
+
+      const enquiry = await prisma.trackedEnquiry.create({
+        data: {
+          workspaceId,
+          variantId: validVariantId,
+          campaignId: parsed.data.campaignId || null,
+          source: parsed.data.source.trim(),
+          contactName: parsed.data.contactName?.trim() || null,
+          summary: parsed.data.summary.trim(),
+          occurredAt: safeOccurred,
+        },
+      });
+      return res.status(201).json({ enquiry });
     } catch (err) {
       return next(err);
     }

@@ -2959,6 +2959,417 @@ async function main() {
           'Content Bank Delete File E2E (Duplicate Safety, Shared Key Preservation, Retriable R2 Delete, Scheduled Protection, Stale Cleanup & Cross-Workspace RBAC)',
           'Duplicate Invite #1 deleted while #2+R2 file intact, shared-key copy preserved R2 object, transient R2 503->502 kept entry retriable then retry deleted R2+DB, scheduled attachment blocked (409+variant link), stale missing entry removed (alreadyMissing=true), other-workspace & reviewer=403'
         );
+
+        // T15: Live Analytics Sync E2E (Overview + Reports & Inbox, LoveWorld Telford Published IG & FB Posts,
+        // Permission Denial + Reconnect Guidance, Confirmed Zero vs Dash, 30D vs All Filter, Double-Sync Idempotency & Separate Tracked Enquiries)
+        const { setAnalyticsFetchForTests } = await import('../server/analyticsSync.js');
+        const {
+          computeRangeAnalytics,
+          formatMetricValue,
+          getSyncStatusDisplay,
+        } = await import('../src/utils/analyticsMetrics.js');
+
+        const lwAnalyticsWsRes = await reqJson(redeployedUrl, adminJar, 'POST', '/api/workspaces', {
+          name: 'LoveWorld Telford Analytics QA',
+          industry: 'Church & Community Ministry',
+          timezone: 'Europe/London',
+          tier: 'TIER_550',
+        });
+        assert.equal(lwAnalyticsWsRes.status, 201);
+        const analyticsWsId = lwAnalyticsWsRes.json.workspace.id;
+
+        const analyticsIgAcc = await prisma.connectedAccount.create({
+          data: {
+            workspaceId: analyticsWsId,
+            platformId: 'INSTAGRAM',
+            displayName: 'CE Telford Instagram',
+            handle: '@cetelford',
+            accountType: 'Instagram Professional',
+            connected: true,
+            verifiedLiveApi: true,
+            connectionState: 'CONNECTED',
+            publishingMode: 'AUTO_PUBLISH',
+            externalAccountId: '17841400000777777',
+            autoPublishEnabled: true,
+            isTestAccount: true,
+            // Initially missing `instagram_manage_insights`!
+            grantedScopes: ['instagram_basic', 'pages_show_list', 'instagram_content_publish'],
+            encryptedAccessToken: encryptSecret('test-ig-analytics-token'),
+            tokenExpiresAt: new Date(Date.now() + 86400 * 1000),
+          },
+        });
+        const analyticsFbAcc = await prisma.connectedAccount.create({
+          data: {
+            workspaceId: analyticsWsId,
+            platformId: 'FACEBOOK',
+            displayName: 'LoveWorld Telford Facebook',
+            handle: '@loveworldtelford',
+            accountType: 'Facebook Page',
+            connected: true,
+            verifiedLiveApi: true,
+            connectionState: 'CONNECTED',
+            publishingMode: 'AUTO_PUBLISH',
+            externalAccountId: '1009988776655',
+            autoPublishEnabled: true,
+            isTestAccount: true,
+            // Initially missing `read_insights`!
+            grantedScopes: ['pages_show_list', 'pages_read_engagement', 'pages_manage_posts'],
+            encryptedAccessToken: encryptSecret('test-fb-analytics-token'),
+            tokenExpiresAt: new Date(Date.now() + 86400 * 1000),
+          },
+        });
+
+        const analyticsCamp = await prisma.campaignBrief.create({
+          data: {
+            workspaceId: analyticsWsId,
+            title: 'LoveWorld Telford Sunday Services',
+            objective: 'Community attendance',
+            coreIdea: 'Sunday service invitations',
+            targetAudience: 'Telford families',
+            keyTakeaways: ['10:00 AM Sunday Service'],
+            callToAction: 'Join us this Sunday',
+            utmCampaign: 'lw_telford_sunday',
+            createdBy: 'ENCIF Admin',
+          },
+        });
+
+        const recentPublishedAt = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000); // 2 days ago (in 30D)
+        const olderPublishedAt = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000); // 45 days ago (only in ALL)
+
+        const recentIgPost = await prisma.channelVariant.create({
+          data: {
+            campaignId: analyticsCamp.id,
+            workspaceId: analyticsWsId,
+            accountId: analyticsIgAcc.id,
+            platformId: 'INSTAGRAM',
+            formatId: 'ig_single_image',
+            headline: 'Sunday Service Invitation — This Week',
+            caption: 'Join LoveWorld Telford this Sunday at 10:00 AM!',
+            hashtags: ['#LoveWorldTelford'],
+            scheduledFor: recentPublishedAt,
+            publishedAt: recentPublishedAt,
+            status: 'PUBLISHED_AUTO',
+            encifApproved: true,
+            approvedVersion: 1,
+            externalPostId: '18012345678900001',
+            externalPostUrl: 'https://www.instagram.com/p/C_lw_telford_live/',
+            idempotencyKey: `analytics-ig-${Date.now()}`,
+          },
+        });
+
+        const olderFbPost = await prisma.channelVariant.create({
+          data: {
+            campaignId: analyticsCamp.id,
+            workspaceId: analyticsWsId,
+            accountId: analyticsFbAcc.id,
+            platformId: 'FACEBOOK',
+            formatId: 'fb_page_update',
+            headline: 'Earlier Month Worship Recap',
+            caption: 'Thank you for joining us last month!',
+            hashtags: ['#LoveWorldTelford'],
+            scheduledFor: olderPublishedAt,
+            publishedAt: olderPublishedAt,
+            status: 'PUBLISHED_AUTO',
+            encifApproved: true,
+            approvedVersion: 1,
+            externalPostId: '1009988776655_998877665544',
+            externalPostUrl: 'https://www.facebook.com/1009988776655/posts/998877665544',
+            idempotencyKey: `analytics-fb-${Date.now()}`,
+          },
+        });
+
+        // 15A. Before first sync -> Awaiting first sync, every unavailable metric shows dash ("—"), NOT zero
+        const preSyncSnap = await reqJson(redeployedUrl, adminJar, 'GET', `/api/workspaces/${analyticsWsId}/snapshot`);
+        assert.equal(preSyncSnap.status, 200);
+        assert.equal(preSyncSnap.json.reportingStatus.syncStatus, 'AWAITING_FIRST_SYNC');
+        assert.equal(getSyncStatusDisplay(preSyncSnap.json).label, 'Awaiting first sync');
+        const pre30d = computeRangeAnalytics(preSyncSnap.json, '30D');
+        assert.equal(formatMetricValue(pre30d.totalReach), '—');
+        assert.equal(formatMetricValue(pre30d.totalViews), '—');
+        assert.equal(formatMetricValue(pre30d.totalEngagement), '—');
+        assert.equal(formatMetricValue(pre30d.totalClicks), '—');
+        assert.equal(formatMetricValue(pre30d.totalEnquiries), '—');
+
+        // Client Reviewer CANNOT trigger Sync Now (403)
+        const revSyncDenied = await reqJson(
+          redeployedUrl,
+          reviewerJar,
+          'POST',
+          `/api/workspaces/${analyticsWsId}/analytics/sync`,
+          {}
+        );
+        assert.equal(revSyncDenied.status, 403);
+
+        try {
+          // 15B. Provider denies insights access -> Sync failed + exact missing permissions + needsReconnect=true
+          setAnalyticsFetchForTests(async (input) => {
+            const u = String(input);
+            if (u.includes('/18012345678900001?fields=')) {
+              return mockJson({
+                id: '18012345678900001',
+                media_type: 'IMAGE',
+                media_product_type: 'FEED',
+                like_count: 17,
+                comments_count: 0,
+              });
+            }
+            if (u.includes('/18012345678900001/insights')) {
+              return new Response(
+                JSON.stringify({
+                  error: {
+                    code: 10,
+                    message: '(#10) Application does not have permission for this action: requires instagram_manage_insights',
+                  },
+                }),
+                { status: 400, headers: { 'Content-Type': 'application/json' } }
+              );
+            }
+            if (u.includes('/1009988776655_998877665544?fields=')) {
+              return mockJson({
+                id: '1009988776655_998877665544',
+                reactions: { summary: { total_count: 0 } },
+                comments: { summary: { total_count: 0 } },
+              });
+            }
+            if (u.includes('/1009988776655_998877665544/insights')) {
+              return new Response(
+                JSON.stringify({
+                  error: {
+                    code: 200,
+                    message: '(#200) Requires read_insights permission to read Page Post insights',
+                  },
+                }),
+                { status: 403, headers: { 'Content-Type': 'application/json' } }
+              );
+            }
+            throw new Error(`Unexpected analytics denial URL: ${u}`);
+          });
+
+          const deniedSync = await reqJson(
+            redeployedUrl,
+            adminJar,
+            'POST',
+            `/api/workspaces/${analyticsWsId}/analytics/sync`,
+            {}
+          );
+          assert.equal(deniedSync.status, 200);
+          assert.equal(deniedSync.json.status, 'FAILED');
+          assert.equal(deniedSync.json.failedCount, 2);
+
+          const deniedSnap = await reqJson(redeployedUrl, adminJar, 'GET', `/api/workspaces/${analyticsWsId}/snapshot`);
+          assert.equal(deniedSnap.json.reportingStatus.syncStatus, 'FAILED');
+          assert.equal(getSyncStatusDisplay(deniedSnap.json).label, 'Sync failed');
+          const igPermIssue = deniedSnap.json.reportingStatus.permissionIssues.find(
+            (p: any) => p.platformId === 'INSTAGRAM'
+          );
+          const fbPermIssue = deniedSnap.json.reportingStatus.permissionIssues.find(
+            (p: any) => p.platformId === 'FACEBOOK'
+          );
+          assert.ok(igPermIssue?.missingPermissions.includes('instagram_manage_insights'));
+          assert.equal(igPermIssue?.needsReconnect, true);
+          assert.ok(fbPermIssue?.missingPermissions.includes('read_insights'));
+          assert.equal(fbPermIssue?.needsReconnect, true);
+
+          // Failed sync must keep unavailable metrics as dash ("—"), never 0!
+          const deniedComputed = computeRangeAnalytics(deniedSnap.json, 'ALL');
+          assert.equal(formatMetricValue(deniedComputed.totalReach), '—');
+          assert.equal(formatMetricValue(deniedComputed.totalEngagement), '—');
+
+          // 15C. Reconnect grants permissions -> Live sync succeeds with modern non-deprecated Meta metrics!
+          await prisma.connectedAccount.update({
+            where: { id: analyticsIgAcc.id },
+            data: {
+              grantedScopes: [
+                'instagram_basic',
+                'pages_show_list',
+                'instagram_content_publish',
+                'instagram_manage_insights',
+              ],
+            },
+          });
+          await prisma.connectedAccount.update({
+            where: { id: analyticsFbAcc.id },
+            data: {
+              grantedScopes: [
+                'pages_show_list',
+                'pages_read_engagement',
+                'pages_manage_posts',
+                'read_insights',
+              ],
+            },
+          });
+
+          let igInsightsCalls = 0;
+          let fbInsightsCalls = 0;
+          setAnalyticsFetchForTests(async (input) => {
+            const u = String(input);
+            // Assert deprecated Meta metrics are NEVER requested
+            assert.ok(!u.includes('impressions'), `Deprecated impressions metric requested: ${u}`);
+            assert.ok(!u.includes('post_clicks'), `Deprecated post_clicks metric requested: ${u}`);
+            assert.ok(!u.includes('post_reactions_by_type_total'), `Deprecated reactions insights metric requested: ${u}`);
+
+            if (u.includes('/18012345678900001?fields=')) {
+              return mockJson({
+                id: '18012345678900001',
+                media_type: 'IMAGE',
+                media_product_type: 'FEED',
+                like_count: 17,
+                comments_count: 0,
+              });
+            }
+            if (u.includes('/18012345678900001/insights')) {
+              igInsightsCalls += 1;
+              return mockJson({
+                data: [
+                  { name: 'views', values: [{ value: 184 }] },
+                  { name: 'reach', values: [{ value: 129 }] },
+                  { name: 'likes', values: [{ value: 17 }] },
+                  { name: 'comments', values: [{ value: 0 }] },
+                  { name: 'shares', values: [{ value: 2 }] },
+                  { name: 'saved', values: [{ value: 5 }] },
+                  { name: 'total_interactions', values: [{ value: 24 }] },
+                ],
+              });
+            }
+            if (u.includes('/1009988776655_998877665544?fields=')) {
+              return mockJson({
+                id: '1009988776655_998877665544',
+                reactions: { summary: { total_count: 0 } },
+                comments: { summary: { total_count: 0 } },
+              });
+            }
+            if (u.includes('/1009988776655_998877665544/insights')) {
+              fbInsightsCalls += 1;
+              return mockJson({
+                data: [
+                  { name: 'post_media_view', values: [{ value: 75 }] },
+                  { name: 'post_total_media_view_unique', values: [{ value: 52 }] },
+                ],
+              });
+            }
+            throw new Error(`Unexpected live analytics URL: ${u}`);
+          });
+
+          const firstSync = await reqJson(
+            redeployedUrl,
+            adminJar,
+            'POST',
+            `/api/workspaces/${analyticsWsId}/analytics/sync`,
+            {}
+          );
+          assert.equal(firstSync.status, 200);
+          assert.equal(firstSync.json.status, 'SYNCED');
+          assert.equal(firstSync.json.syncedCount, 2);
+          assert.equal(firstSync.json.failedCount, 0);
+          assert.equal(igInsightsCalls, 1);
+          assert.equal(fbInsightsCalls, 1);
+
+          // Simulate page refresh (fresh snapshot read) & verify BOTH 30D and ALL totals + confirmed 0 vs dash
+          const syncedSnap1 = await reqJson(redeployedUrl, adminJar, 'GET', `/api/workspaces/${analyticsWsId}/snapshot`);
+          assert.equal(syncedSnap1.status, 200);
+          assert.equal(syncedSnap1.json.reportingStatus.syncStatus, 'SYNCED');
+          assert.ok(getSyncStatusDisplay(syncedSnap1.json).label.startsWith('Last synced '));
+
+          const range30d1 = computeRangeAnalytics(syncedSnap1.json, '30D');
+          const rangeAll1 = computeRangeAnalytics(syncedSnap1.json, 'ALL');
+
+          // 30D includes ONLY the recent IG post (2 days ago): reach=129, views=184, engagement=24, clicks=null ("—"), enquiries=null ("—")
+          assert.equal(range30d1.syncedPostsInRange.length, 1);
+          assert.equal(range30d1.totalReach, 129);
+          assert.equal(range30d1.totalViews, 184);
+          assert.equal(range30d1.totalEngagement, 24);
+          assert.equal(range30d1.totalClicks, null);
+          assert.equal(formatMetricValue(range30d1.totalClicks), '—');
+          assert.equal(range30d1.totalEnquiries, null);
+          assert.equal(formatMetricValue(range30d1.totalEnquiries), '—');
+
+          // ALL includes BOTH recent IG post + 45-day-old FB post: reach=181, views=259, engagement=24 (24 + confirmed 0)
+          assert.equal(rangeAll1.syncedPostsInRange.length, 2);
+          assert.equal(rangeAll1.totalReach, 181);
+          assert.equal(rangeAll1.totalViews, 259);
+          assert.equal(rangeAll1.totalEngagement, 24);
+          assert.equal(rangeAll1.totalClicks, null);
+
+          // Verify confirmed zero renders "0" while unavailable clicks renders "—" on the FB post!
+          const snapFbPost = syncedSnap1.json.variants.find((v: any) => v.id === olderFbPost.id);
+          assert.equal(snapFbPost.metrics[0].engagement, 0);
+          assert.equal(formatMetricValue(snapFbPost.metrics[0].engagement), '0');
+          assert.equal(snapFbPost.metrics[0].clicks, null);
+          assert.equal(formatMetricValue(snapFbPost.metrics[0].clicks), '—');
+
+          // 15D. Sync TWICE -> confirm ZERO double-counting in DB and in both 30D and ALL views!
+          const secondSync = await reqJson(
+            redeployedUrl,
+            adminJar,
+            'POST',
+            `/api/workspaces/${analyticsWsId}/analytics/sync`,
+            {}
+          );
+          assert.equal(secondSync.status, 200);
+          assert.equal(secondSync.json.syncedCount, 2);
+          assert.equal(
+            await prisma.postMetricSnapshot.count({ where: { variantId: recentIgPost.id } }),
+            1
+          );
+          assert.equal(
+            await prisma.postMetricSnapshot.count({ where: { variantId: olderFbPost.id } }),
+            1
+          );
+
+          const syncedSnap2 = await reqJson(redeployedUrl, adminJar, 'GET', `/api/workspaces/${analyticsWsId}/snapshot`);
+          assert.equal(computeRangeAnalytics(syncedSnap2.json, '30D').totalReach, 129);
+          assert.equal(computeRangeAnalytics(syncedSnap2.json, 'ALL').totalReach, 181);
+          assert.equal(computeRangeAnalytics(syncedSnap2.json, 'ALL').totalViews, 259);
+          assert.equal(computeRangeAnalytics(syncedSnap2.json, 'ALL').totalEngagement, 24);
+
+          // 15E. Separate Tracked Enquiries: only counted when actual TrackedEnquiry records exist, filtered by 30D / ALL
+          const oldEnq = await reqJson(
+            redeployedUrl,
+            adminJar,
+            'POST',
+            `/api/workspaces/${analyticsWsId}/enquiries`,
+            {
+              variantId: olderFbPost.id,
+              source: 'utm_conversion',
+              summary: 'Visitor registered for Sunday service 45 days ago',
+              occurredAt: olderPublishedAt.toISOString(),
+            }
+          );
+          assert.equal(oldEnq.status, 201);
+
+          const snapWithOldEnq = await reqJson(redeployedUrl, adminJar, 'GET', `/api/workspaces/${analyticsWsId}/snapshot`);
+          assert.equal(computeRangeAnalytics(snapWithOldEnq.json, '30D').totalEnquiries, 0);
+          assert.equal(computeRangeAnalytics(snapWithOldEnq.json, 'ALL').totalEnquiries, 1);
+
+          const recentEnq = await reqJson(
+            redeployedUrl,
+            adminJar,
+            'POST',
+            `/api/workspaces/${analyticsWsId}/enquiries`,
+            {
+              variantId: recentIgPost.id,
+              source: 'manual_enquiry',
+              contactName: 'Telford Family',
+              summary: 'Asked for Sunday children church details',
+              occurredAt: recentPublishedAt.toISOString(),
+            }
+          );
+          assert.equal(recentEnq.status, 201);
+
+          const snapWithBothEnq = await reqJson(redeployedUrl, adminJar, 'GET', `/api/workspaces/${analyticsWsId}/snapshot`);
+          assert.equal(computeRangeAnalytics(snapWithBothEnq.json, '30D').totalEnquiries, 1);
+          assert.equal(computeRangeAnalytics(snapWithBothEnq.json, 'ALL').totalEnquiries, 2);
+          // Social metrics stay strictly separate & unchanged
+          assert.equal(computeRangeAnalytics(snapWithBothEnq.json, '30D').totalReach, 129);
+          assert.equal(computeRangeAnalytics(snapWithBothEnq.json, 'ALL').totalReach, 181);
+
+          pass(
+            'Live Analytics Sync E2E (LoveWorld Telford IG & FB Insights, Permission Denial + Reconnect, Confirmed 0 vs Dash, 30D/All Filter, Double-Sync Idempotency & Separate Enquiries)',
+            'Pre-sync=Awaiting first sync (all "—"); reviewer=403; denied IG/FB reported instagram_manage_insights & read_insights + needsReconnect=true; live sync stored 129 IG reach (30D) + 52 FB reach (45d old -> 181 ALL), confirmed FB 0 engagement="0" vs clicks="—"; second sync kept 1 row/variant with zero double-counting; separate TrackedEnquiry filtered 1 (30D) / 2 (ALL)'
+          );
+        } finally {
+          setAnalyticsFetchForTests(null);
+        }
       } finally {
         if (redeployedServer) {
           if (typeof (redeployedServer as any).closeAllConnections === 'function') {

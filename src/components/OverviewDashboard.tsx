@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -6,13 +6,21 @@ import {
   CheckCircle2,
   ChevronRight,
   Layers,
+  RefreshCw,
   Send,
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
 import { adapterRegistry } from '../adapters/registry';
-import { WorkspaceSnapshot } from '../api/client';
+import { apiRequest, WorkspaceSnapshot } from '../api/client';
 import { SERVICE_TIERS } from '../data/serviceTiers';
+import {
+  AnalyticsRange,
+  computeRangeAnalytics,
+  formatMetricValue,
+  formatShortDateInTz,
+  getSyncStatusDisplay,
+} from '../utils/analyticsMetrics';
 import { ConnectionStatePill, PlatformBadge } from './PlatformGlyph';
 import {
   HatchedBarChart,
@@ -24,30 +32,77 @@ import {
 interface OverviewDashboardProps {
   snapshot: WorkspaceSnapshot;
   onNavigate: (tab: string) => void;
+  onRefreshSnapshot: () => Promise<void>;
+  onNotify: (msg: string) => void;
 }
 
 export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   snapshot,
   onNavigate,
+  onRefreshSnapshot,
+  onNotify,
 }) => {
-  const { workspace, accounts, publishJobs, workerHeartbeats } = snapshot;
+  const { workspace, accounts, publishJobs, workerHeartbeats, reportingStatus } = snapshot;
+  const [range, setRange] = useState<AnalyticsRange>('30D');
+  const [syncing, setSyncing] = useState(false);
+
+  const canSyncNow = Boolean(snapshot.permissions.capabilities['workspace:manage_settings']);
+  const tz = workspace.timezone || 'Europe/London';
   const variants = snapshot.variants.filter((v) => v.status !== 'ARCHIVED');
   const tierKey = workspace.tier === 'TIER_550' ? 'tier_550' : 'tier_400';
   const tier = SERVICE_TIERS[tierKey];
 
-  const publishedWithMetrics = variants.filter((v) => v.metrics.length > 0);
-  const totalReach = publishedWithMetrics.reduce(
-    (sum, v) => sum + (v.metrics[0]?.reach ?? 0),
-    0
-  );
-  const totalEngagement = publishedWithMetrics.reduce(
-    (sum, v) => sum + (v.metrics[0]?.engagement ?? 0),
-    0
-  );
-  const totalEnquiries = publishedWithMetrics.reduce(
-    (sum, v) => sum + (v.metrics[0]?.trackedEnquiries ?? 0),
-    0
-  );
+  const analytics30d = useMemo(() => computeRangeAnalytics(snapshot, '30D'), [snapshot]);
+  const analyticsAll = useMemo(() => computeRangeAnalytics(snapshot, 'ALL'), [snapshot]);
+  const activeAnalytics = range === '30D' ? analytics30d : analyticsAll;
+
+  const syncDisplay = getSyncStatusDisplay(snapshot);
+
+  const buildSeries = (items: typeof analytics30d.syncedPostsInRange): PerformancePoint[] => {
+    if (items.length === 0) {
+      return [
+        {
+          label: range === '30D' ? 'Last 30D' : 'All Time',
+          reach: null,
+          views: null,
+          engagement: null,
+          deltaLabel: syncDisplay.label,
+        },
+      ];
+    }
+    return items.slice(-10).map((v) => {
+      const m = v.metrics[0];
+      return {
+        label: formatShortDateInTz(v.publishedAt || v.scheduledFor, tz),
+        postTitle: v.headline || v.caption.slice(0, 32),
+        reach: m?.reach ?? null,
+        views: m?.views ?? null,
+        engagement: m?.engagement ?? null,
+        deltaLabel: m?.metricSource || 'Meta Graph API',
+      };
+    });
+  };
+
+  const seriesByRange: Record<string, PerformancePoint[]> = {
+    '30D': buildSeries(analytics30d.syncedPostsInRange),
+    ALL: buildSeries(analyticsAll.syncedPostsInRange),
+  };
+
+  const handleSyncNow = async () => {
+    setSyncing(true);
+    try {
+      const res = await apiRequest<{ summaryMessage?: string }>(
+        `/api/workspaces/${workspace.id}/analytics/sync`,
+        { method: 'POST', body: JSON.stringify({}) }
+      );
+      onNotify(res.summaryMessage || 'Analytics sync completed.');
+      await onRefreshSnapshot();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Analytics sync failed.');
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   const approvedCount = variants.filter(
     (v) => v.encifApproved && v.approvedVersion === v.contentVersion
@@ -65,27 +120,6 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
     variants.length > 0 ? Math.round((approvedCount / variants.length) * 100) : 100;
 
   const latestWorker = workerHeartbeats[0] ?? null;
-
-  // Honest series built from real persisted metrics (zeros when nothing synced yet)
-  const seriesPoints: PerformancePoint[] =
-    publishedWithMetrics.length > 0
-      ? publishedWithMetrics.slice(-6).map((v, idx) => ({
-          label: `Post ${idx + 1}`,
-          reach: v.metrics[0]?.reach ?? 0,
-          enquiries: v.metrics[0]?.trackedEnquiries ?? 0,
-          deltaLabel: v.metrics[0]?.metricSource || 'PostgreSQL Snapshot',
-        }))
-      : [
-          { label: 'W1', reach: 0, enquiries: 0, deltaLabel: 'No synced metrics yet' },
-          { label: 'W2', reach: 0, enquiries: 0, deltaLabel: 'No synced metrics yet' },
-          { label: 'W3', reach: 0, enquiries: 0, deltaLabel: 'No synced metrics yet' },
-          { label: 'Now', reach: 0, enquiries: 0, deltaLabel: 'Awaiting live sync' },
-        ];
-
-  const seriesByRange: Record<string, PerformancePoint[]> = {
-    '30D': seriesPoints,
-    ALL: seriesPoints,
-  };
 
   const corePlatforms = ['LINKEDIN', 'INSTAGRAM', 'TIKTOK', 'YOUTUBE'] as const;
   const barColors = [
@@ -111,38 +145,122 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   });
 
   const allAdapters = adapterRegistry.listAll();
+  const permissionIssues = reportingStatus.permissionIssues || [];
 
   return (
     <div className="space-y-5">
-      {/* Top Split: Left KPI Summary + Right Vermilion Hero Card */}
+      {/* Permission Denial / Reconnect Banner when Meta denies insights access */}
+      {(syncDisplay.kind === 'FAILED' || permissionIssues.length > 0) && (
+        <div className="rounded-[20px] bg-rose-500/10 border border-rose-500/35 px-5 py-3.5 flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <div className="space-y-1 min-w-0">
+              <p className="text-xs font-extrabold text-rose-200">
+                {syncDisplay.kind === 'FAILED'
+                  ? 'Live Analytics Sync Failed'
+                  : 'Insights Permissions Needed'}
+              </p>
+              {permissionIssues.length > 0 ? (
+                <div className="space-y-1">
+                  {permissionIssues.map((issue) => (
+                    <p key={issue.accountId} className="text-xs text-zinc-200 break-words">
+                      <strong>{issue.accountDisplayName}</strong> ({issue.platformId}):{' '}
+                      {issue.missingPermissions.length > 0 && (
+                        <span>
+                          Missing permission(s):{' '}
+                          <code className="px-1.5 py-0.5 rounded bg-black/40 text-rose-200 font-mono text-[11px]">
+                            {issue.missingPermissions.join(', ')}
+                          </code>
+                          .{' '}
+                        </span>
+                      )}
+                      {issue.needsReconnect
+                        ? 'Reconnect required in Channels.'
+                        : 'Reconnect not required.'}{' '}
+                      <span className="text-zinc-400">{issue.reason}</span>
+                    </p>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-zinc-200 break-words">{syncDisplay.detail}</p>
+              )}
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {permissionIssues.some((p) => p.needsReconnect) && (
+              <button
+                type="button"
+                onClick={() => onNavigate('channels')}
+                className="px-3 py-1.5 rounded-xl bg-rose-500 hover:bg-rose-400 text-white text-xs font-extrabold"
+              >
+                Reconnect in Channels
+              </button>
+            )}
+            {canSyncNow && (
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={handleSyncNow}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#1A1A22] hover:bg-[#252530] border border-[#343445] text-white text-xs font-bold disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                {syncing ? 'Syncing…' : 'Sync Now'}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Top Split: Left Tracked Enquiries (strictly separate) + Right Vermilion Synced Reach Card */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
         <div className="xl:col-span-5 rounded-[24px] bg-[#111115] border border-[#22222B] p-6 flex flex-col justify-between">
           <div>
             <div className="flex items-center justify-between gap-2">
               <p className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                Recorded Enquiries & Activity
+                Tracked Enquiries ({range === '30D' ? '30D' : 'All'})
               </p>
               <span className="px-2.5 py-0.5 rounded-full bg-[#1B1B22] border border-[#2C2C38] text-[11px] font-bold text-[#F5C518]">
                 £{tier.monthlyPriceGBP}/mo · {tier.name}
               </span>
             </div>
 
-            <div className="mt-2.5 flex items-center gap-3">
+            <div className="mt-2.5 flex items-center gap-3 flex-wrap">
               <h2 className="text-4xl font-extrabold tracking-tight text-white tabular-nums">
-                {totalEnquiries.toLocaleString()}
+                {formatMetricValue(activeAnalytics.totalEnquiries)}
                 <span className="text-lg font-semibold text-zinc-500 ml-1.5">enquiries</span>
               </h2>
-              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#1C1C24] border border-[#2D2D3A] text-zinc-200 text-xs font-bold">
-                {workspace.isDemo ? 'Demo DB' : 'PostgreSQL'}
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#1C1C24] border border-[#2D2D3A] text-zinc-200 text-[11px] font-bold">
+                {activeAnalytics.totalEnquiries !== null
+                  ? 'Recorded conversions'
+                  : 'No enquiry tracker linked'}
               </span>
             </div>
-            <p className="mt-1 text-xs text-zinc-500">
-              {totalEngagement.toLocaleString()} synced engagements ·{' '}
-              {snapshot.reportingStatus.note}
+            <p className="mt-1.5 text-xs text-zinc-400">
+              {activeAnalytics.totalEnquiries !== null
+                ? `${activeAnalytics.enquiriesInRange.length} actual enquiry record(s) in ${
+                    range === '30D' ? 'the last 30 days' : 'all time'
+                  }. Kept separate from social metrics.`
+                : 'Enquiries are counted separately only when Rupa has an actual enquiry record or tracked conversion.'}
             </p>
+
+            {/* Separate Synced Social Summary Row (filtered by 30D / All) */}
+            <div className="mt-3 pt-3 border-t border-[#1E1E26] flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-zinc-400">
+                Synced Engagement ({range === '30D' ? '30D' : 'All'}):{' '}
+                <strong className="text-white tabular-nums">
+                  {formatMetricValue(activeAnalytics.totalEngagement)}
+                </strong>
+              </span>
+              <span className="text-zinc-400">
+                Synced Views:{' '}
+                <strong className="text-white tabular-nums">
+                  {formatMetricValue(activeAnalytics.totalViews)}
+                </strong>
+              </span>
+            </div>
           </div>
 
-          <div className="mt-6 grid grid-cols-2 gap-3">
+          <div className="mt-5 grid grid-cols-2 gap-3">
             <button
               type="button"
               onClick={() => onNavigate('calendar')}
@@ -218,15 +336,28 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
         <div className="xl:col-span-7">
           <VermilionPerformanceCard
-            title="Verified Cross-Platform Reach"
-            headlineValue={totalReach.toLocaleString()}
-            deltaLabel={
-              publishedWithMetrics.length > 0
-                ? `${publishedWithMetrics.length} synced`
-                : 'Awaiting live sync'
-            }
+            title={`Verified Cross-Platform Reach (${range === '30D' ? '30D' : 'All'})`}
+            headlineValue={formatMetricValue(activeAnalytics.totalReach)}
+            deltaLabel={syncDisplay.label}
             seriesByRange={seriesByRange}
-            subtitle={`Persisted PostgreSQL workspace: ${workspace.name} · Role: ${snapshot.permissions.role.replace(/_/g, ' ')}`}
+            activeRange={range}
+            onRangeChange={(r) => setRange(r === 'ALL' ? 'ALL' : '30D')}
+            subtitle={`${workspace.name} · ${activeAnalytics.syncedPostsInRange.length} synced post${
+              activeAnalytics.syncedPostsInRange.length === 1 ? '' : 's'
+            } in ${range === '30D' ? 'last 30 days' : 'all time'}`}
+            headerAction={
+              canSyncNow ? (
+                <button
+                  type="button"
+                  disabled={syncing}
+                  onClick={handleSyncNow}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/25 hover:bg-black/40 border border-white/25 text-white text-[11px] font-bold transition-colors disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3 h-3 ${syncing ? 'animate-spin' : ''}`} />
+                  {syncing ? 'Syncing…' : 'Sync Now'}
+                </button>
+              ) : undefined
+            }
           />
         </div>
       </div>
@@ -367,6 +498,20 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                   processed: {latestWorker.jobsProcessed}
                 </p>
               )}
+              <p className="text-[11px] text-zinc-400">
+                Analytics Sync:{' '}
+                <strong
+                  className={
+                    syncDisplay.kind === 'SYNCED'
+                      ? 'text-[#4ADE80]'
+                      : syncDisplay.kind === 'FAILED'
+                      ? 'text-rose-300'
+                      : 'text-[#F5C518]'
+                  }
+                >
+                  {syncDisplay.label}
+                </strong>
+              </p>
             </div>
 
             {productionFlagged.length > 0 ? (

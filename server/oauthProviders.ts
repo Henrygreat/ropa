@@ -16,6 +16,7 @@ export interface ProviderOAuthConfig {
   defaultCallbackPath: string;
   requiredReadScopes: string[];
   requiredPublishScopes: string[];
+  requiredInsightsScopes: string[];
   officialDocsUrl: string;
   accountRequirementNote: string;
 }
@@ -38,6 +39,7 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     defaultCallbackPath: '/api/oauth/linkedin/callback',
     requiredReadScopes: ['openid', 'profile', 'email'],
     requiredPublishScopes: ['w_member_social'],
+    requiredInsightsScopes: [],
     officialDocsUrl:
       'https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/posts-api',
     accountRequirementNote:
@@ -60,6 +62,7 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     defaultCallbackPath: '/api/oauth/instagram/callback',
     requiredReadScopes: ['instagram_basic', 'pages_show_list'],
     requiredPublishScopes: ['instagram_content_publish'],
+    requiredInsightsScopes: ['instagram_manage_insights'],
     officialDocsUrl:
       'https://developers.facebook.com/docs/instagram-platform/instagram-graph-api/content-publishing',
     accountRequirementNote:
@@ -82,6 +85,7 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     defaultCallbackPath: '/api/oauth/facebook/callback',
     requiredReadScopes: ['pages_show_list', 'pages_read_engagement'],
     requiredPublishScopes: ['pages_manage_posts'],
+    requiredInsightsScopes: ['read_insights', 'pages_read_engagement'],
     officialDocsUrl: 'https://developers.facebook.com/docs/pages-api/posts',
     accountRequirementNote:
       'Requires a Facebook Page where the authorizing user holds publishing permissions and Meta App Review for pages_manage_posts.',
@@ -103,6 +107,7 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     defaultCallbackPath: '/api/oauth/tiktok/callback',
     requiredReadScopes: ['user.info.basic'],
     requiredPublishScopes: ['video.publish'],
+    requiredInsightsScopes: [],
     officialDocsUrl: 'https://developers.tiktok.com/doc/content-posting-api-get-started',
     accountRequirementNote:
       'Uses OAuth v2 with PKCE (S256). Unaudited apps are restricted to SELF_ONLY visibility until TikTok Content Posting API audit approval.',
@@ -124,6 +129,7 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     defaultCallbackPath: '/api/oauth/youtube/callback',
     requiredReadScopes: ['youtube.readonly'],
     requiredPublishScopes: ['youtube.upload'],
+    requiredInsightsScopes: [],
     officialDocsUrl: 'https://developers.google.com/youtube/v3/docs/videos/insert',
     accountRequirementNote:
       'Manual handoff supported now. Live YouTube Data API v3 OAuth requires Google OAuth verification for youtube.upload.',
@@ -145,6 +151,7 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     defaultCallbackPath: '/api/oauth/x/callback',
     requiredReadScopes: ['tweet.read', 'users.read'],
     requiredPublishScopes: ['tweet.write'],
+    requiredInsightsScopes: [],
     officialDocsUrl: 'https://developer.x.com/en/docs/x-api/tweets/manage-tweets/introduction',
     accountRequirementNote:
       'Manual handoff supported. Live auto-publishing requires paid X API tier & OAuth 2.0 PKCE setup.',
@@ -166,6 +173,7 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     defaultCallbackPath: '/api/oauth/threads/callback',
     requiredReadScopes: ['threads_basic'],
     requiredPublishScopes: ['threads_content_publish'],
+    requiredInsightsScopes: [],
     officialDocsUrl: 'https://developers.facebook.com/docs/threads',
     accountRequirementNote:
       'Manual handoff supported. Live publishing requires Meta Threads API App Review.',
@@ -187,6 +195,7 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     defaultCallbackPath: '/api/oauth/pinterest/callback',
     requiredReadScopes: ['boards:read'],
     requiredPublishScopes: ['pins:write'],
+    requiredInsightsScopes: [],
     officialDocsUrl: 'https://developers.pinterest.com/docs/api/v5/pins-create',
     accountRequirementNote:
       'Manual handoff supported. Live Pin creation requires Pinterest API v5 Standard Access.',
@@ -208,6 +217,7 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     defaultCallbackPath: '/api/oauth/bluesky/callback',
     requiredReadScopes: ['atproto'],
     requiredPublishScopes: ['app.bsky.feed.post'],
+    requiredInsightsScopes: [],
     officialDocsUrl: 'https://docs.bsky.app/docs/tutorials/creating-a-post',
     accountRequirementNote:
       'Manual handoff supported. Live AT Protocol OAuth/DPoP integration planned.',
@@ -229,6 +239,7 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     defaultCallbackPath: '/api/oauth/snapchat/callback',
     requiredReadScopes: ['snapchat-profile-api'],
     requiredPublishScopes: ['snapchat-profile-api'],
+    requiredInsightsScopes: [],
     officialDocsUrl:
       'https://developers.snap.com/api/marketing-api/Public-Profile-API/Introduction',
     accountRequirementNote:
@@ -251,6 +262,7 @@ export const PROVIDER_CATALOG: Record<PlatformId, ProviderOAuthConfig> = {
     defaultCallbackPath: '/api/oauth/google_business/callback',
     requiredReadScopes: ['https://www.googleapis.com/auth/business.manage'],
     requiredPublishScopes: ['https://www.googleapis.com/auth/business.manage'],
+    requiredInsightsScopes: [],
     officialDocsUrl:
       'https://developers.google.com/my-business/reference/rest/v4/accounts.locations.localPosts',
     accountRequirementNote:
@@ -335,7 +347,13 @@ export function buildProviderAuthorizeUrl(
 
     case 'FACEBOOK':
     case 'INSTAGRAM': {
-      const scopes = [...cfg.requiredReadScopes, ...cfg.requiredPublishScopes];
+      const scopes = Array.from(
+        new Set([
+          ...cfg.requiredReadScopes,
+          ...cfg.requiredPublishScopes,
+          ...cfg.requiredInsightsScopes,
+        ])
+      );
       const params = new URLSearchParams({
         client_id: clientId,
         redirect_uri: redirectUri,
@@ -806,5 +824,65 @@ export function evaluatePublishEligibility(account: {
     eligibleForAutoPublish: true,
     statusLabel: 'Eligible for Auto-Publish',
     reasons: [],
+  };
+}
+
+export function evaluateInsightsEligibility(account: {
+  platformId: PlatformId;
+  connectionState: string;
+  grantedScopes: string[];
+  tokenExpiresAt: Date | null;
+}): {
+  supported: boolean;
+  eligibleForInsights: boolean;
+  missingPermissions: string[];
+  needsReconnect: boolean;
+  reason: string | null;
+} {
+  const cfg = PROVIDER_CATALOG[account.platformId];
+  const required = cfg.requiredInsightsScopes || [];
+  if (required.length === 0) {
+    return {
+      supported: false,
+      eligibleForInsights: false,
+      missingPermissions: [],
+      needsReconnect: false,
+      reason: `Live insights API sync is not enabled for ${cfg.name}.`,
+    };
+  }
+  if (account.connectionState !== 'CONNECTED') {
+    return {
+      supported: true,
+      eligibleForInsights: false,
+      missingPermissions: required,
+      needsReconnect: true,
+      reason: `${cfg.name} account is not connected via live OAuth. Connect in Channels to sync live metrics.`,
+    };
+  }
+  if (account.tokenExpiresAt && account.tokenExpiresAt.getTime() <= Date.now()) {
+    return {
+      supported: true,
+      eligibleForInsights: false,
+      missingPermissions: [],
+      needsReconnect: true,
+      reason: `${cfg.name} OAuth token has expired. Reconnect this account in Channels to resume analytics sync.`,
+    };
+  }
+  const missing = required.filter((s) => !account.grantedScopes.includes(s));
+  if (missing.length > 0) {
+    return {
+      supported: true,
+      eligibleForInsights: false,
+      missingPermissions: missing,
+      needsReconnect: true,
+      reason: `Missing ${cfg.name} permission(s): ${missing.join(', ')}. Reconnect this account in Channels and grant Insights access.`,
+    };
+  }
+  return {
+    supported: true,
+    eligibleForInsights: true,
+    missingPermissions: [],
+    needsReconnect: false,
+    reason: null,
   };
 }

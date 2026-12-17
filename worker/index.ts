@@ -13,15 +13,21 @@ import {
   evaluateAutoPublishDispatchSupport,
 } from '../server/publishSupport.js';
 import { sanitizePublishError } from '../server/errorSanitizer.js';
+import { syncAllWorkspacesAnalytics } from '../server/analyticsSync.js';
 
 const prisma = new PrismaClient();
 const WORKER_ID = process.env.WORKER_ID || `rupa-worker-${os.hostname()}-${process.pid}`;
 const POLL_INTERVAL_MS = Number(process.env.WORKER_POLL_INTERVAL_MS || 15000);
 const WORKER_CONCURRENCY = Math.max(1, Math.min(20, Number(process.env.WORKER_CONCURRENCY || 5)));
 const HEALTH_PORT = Number(process.env.WORKER_HEALTH_PORT || 8090);
+const ANALYTICS_SYNC_INTERVAL_MS = Math.max(
+  60_000,
+  Number(process.env.ANALYTICS_SYNC_INTERVAL_MS || 900_000)
+);
 
 let lastPollAt: Date | null = null;
 let lastSuccessAt: Date | null = null;
+let lastAnalyticsSyncCycleAt = 0;
 let lastError: string | null = null;
 let jobsProcessed = 0;
 let shuttingDown = false;
@@ -946,6 +952,25 @@ export async function runSinglePollCycle(
     }
     lastSuccessAt = new Date();
     lastError = null;
+
+    // Periodically sync live Facebook/Instagram post metrics without blocking or failing publish polls
+    if (
+      process.env.NODE_ENV !== 'test' &&
+      Date.now() - lastAnalyticsSyncCycleAt >= ANALYTICS_SYNC_INTERVAL_MS
+    ) {
+      lastAnalyticsSyncCycleAt = Date.now();
+      syncAllWorkspacesAnalytics(db)
+        .then((summary) => {
+          if (summary.workspacesChecked > 0) {
+            log('info', 'Completed scheduled analytics sync', summary);
+          }
+        })
+        .catch((err) => {
+          log('warn', 'Scheduled analytics sync failed', {
+            error: err instanceof Error ? err.message : 'Unknown analytics sync error',
+          });
+        });
+    }
 
     await db.workerHeartbeat.upsert({
       where: { workerId },

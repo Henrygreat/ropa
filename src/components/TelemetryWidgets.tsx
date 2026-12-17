@@ -79,9 +79,11 @@ export const MiniSparkline: React.FC<{ values: number[]; positive: boolean }> = 
 
 export interface PerformancePoint {
   label: string;
-  reach: number;
-  enquiries: number;
+  reach: number | null;
+  views?: number | null;
+  engagement?: number | null;
   deltaLabel: string;
+  postTitle?: string;
 }
 
 /**
@@ -92,12 +94,25 @@ export const VermilionPerformanceCard: React.FC<{
   headlineValue: string;
   deltaLabel: string;
   seriesByRange: Record<string, PerformancePoint[]>;
+  activeRange?: string;
+  onRangeChange?: (range: string) => void;
   subtitle?: string;
-}> = ({ title, headlineValue, deltaLabel, seriesByRange, subtitle }) => {
+  headerAction?: React.ReactNode;
+}> = ({
+  title,
+  headlineValue,
+  deltaLabel,
+  seriesByRange,
+  activeRange: controlledRange,
+  onRangeChange,
+  subtitle,
+  headerAction,
+}) => {
   const ranges = Object.keys(seriesByRange);
-  const [activeRange, setActiveRange] = useState(ranges[2] ?? ranges[0]);
+  const [internalRange, setInternalRange] = useState(ranges[0] ?? '30D');
+  const activeRange = controlledRange ?? internalRange;
   const data = seriesByRange[activeRange] ?? [];
-  const [hoveredIdx, setHoveredIdx] = useState<number>(Math.max(0, data.length - 3));
+  const [hoveredIdx, setHoveredIdx] = useState<number>(Math.max(0, data.length - 1));
 
   const safeIdx = Math.min(hoveredIdx, Math.max(0, data.length - 1));
   const activePoint = data[safeIdx];
@@ -109,13 +124,18 @@ export const VermilionPerformanceCard: React.FC<{
   const padT = 18;
   const padB = 26;
 
-  const maxVal = Math.max(...data.map((d) => d.reach), 100);
-  const minVal = Math.min(...data.map((d) => d.reach), 0) * 0.65;
+  const numericValues = data.map((d) => d.reach ?? d.views ?? 0);
+  const maxVal = Math.max(...numericValues, 10);
+  const minVal = Math.min(...numericValues, 0) * 0.65;
   const span = Math.max(1, maxVal - minVal);
 
   const coords = data.map((d, i) => {
-    const x = padL + (i / Math.max(1, data.length - 1)) * (width - padL - padR);
-    const y = padT + (1 - (d.reach - minVal) / span) * (height - padT - padB);
+    const plotVal = d.reach ?? d.views ?? 0;
+    const x =
+      data.length === 1
+        ? width / 2
+        : padL + (i / Math.max(1, data.length - 1)) * (width - padL - padR);
+    const y = padT + (1 - (plotVal - minVal) / span) * (height - padT - padB);
     return { x, y, ...d };
   });
 
@@ -150,25 +170,29 @@ export const VermilionPerformanceCard: React.FC<{
           {subtitle && <p className="mt-1 text-xs text-white/80">{subtitle}</p>}
         </div>
 
-        {/* Range Switcher */}
-        <div className="flex items-center gap-1 bg-black/15 p-1 rounded-full border border-white/15">
-          {ranges.map((r) => (
-            <button
-              key={r}
-              type="button"
-              onClick={() => {
-                setActiveRange(r);
-                setHoveredIdx(Math.max(0, (seriesByRange[r]?.length ?? 1) - 2));
-              }}
-              className={`px-2.5 py-1 rounded-full text-[11px] font-bold transition-all ${
-                activeRange === r
-                  ? 'bg-white text-[#121216] shadow-sm'
-                  : 'text-white/80 hover:text-white'
-              }`}
-            >
-              {r}
-            </button>
-          ))}
+        {/* Range Switcher + Optional Admin Sync Action */}
+        <div className="flex items-center gap-2 flex-wrap">
+          {headerAction}
+          <div className="flex items-center gap-1 bg-black/15 p-1 rounded-full border border-white/15">
+            {ranges.map((r) => (
+              <button
+                key={r}
+                type="button"
+                onClick={() => {
+                  if (onRangeChange) onRangeChange(r);
+                  else setInternalRange(r);
+                  setHoveredIdx(Math.max(0, (seriesByRange[r]?.length ?? 1) - 1));
+                }}
+                className={`px-2.5 py-1 rounded-full text-[11px] font-bold transition-all ${
+                  activeRange === r
+                    ? 'bg-white text-[#121216] shadow-sm'
+                    : 'text-white/80 hover:text-white'
+                }`}
+              >
+                {r === 'ALL' ? 'All' : r}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -287,22 +311,28 @@ export const VermilionPerformanceCard: React.FC<{
           ))}
         </svg>
 
-        {/* Floating Obsidian Tooltip Card (matching reference screenshot) */}
+        {/* Floating Obsidian Tooltip Card */}
         {activePoint && (
-          <div className="mt-2 sm:mt-0 sm:absolute sm:top-4 sm:right-3 bg-[#101014]/95 backdrop-blur-md border border-white/10 rounded-2xl px-4 py-3 shadow-2xl min-w-[178px]">
-            <div className="flex items-center justify-between text-[11px] text-zinc-400">
-              <span>{activePoint.label}</span>
-              <span className="font-bold text-white tabular-nums">
-                {activePoint.reach.toLocaleString()} reach
+          <div className="mt-2 sm:mt-0 sm:absolute sm:top-4 sm:right-3 bg-[#101014]/95 backdrop-blur-md border border-white/10 rounded-2xl px-4 py-3 shadow-2xl min-w-[190px]">
+            <div className="flex items-center justify-between gap-3 text-[11px] text-zinc-400">
+              <span className="truncate max-w-[120px]">
+                {activePoint.postTitle || activePoint.label}
+              </span>
+              <span className="font-bold text-white tabular-nums shrink-0">
+                {activePoint.reach !== null && activePoint.reach !== undefined
+                  ? `${activePoint.reach.toLocaleString()} reach`
+                  : '— reach'}
               </span>
             </div>
-            <div className="my-2 flex items-center justify-center rounded-lg bg-[#1C1C23] py-1 text-xs font-bold text-[#4ADE80] tabular-nums">
+            <div className="my-2 flex items-center justify-center rounded-lg bg-[#1C1C23] px-2 py-1 text-[11px] font-bold text-[#4ADE80] tabular-nums truncate">
               {activePoint.deltaLabel}
             </div>
             <div className="flex items-center justify-between text-[11px] text-zinc-400">
-              <span>Tracked Enquiries</span>
+              <span>Engagement</span>
               <span className="font-bold text-[#F5C518] tabular-nums">
-                {activePoint.enquiries} leads
+                {activePoint.engagement !== null && activePoint.engagement !== undefined
+                  ? activePoint.engagement.toLocaleString()
+                  : '—'}
               </span>
             </div>
           </div>
